@@ -24,7 +24,7 @@ export LIBRARY_PATH="$prefix_dir/lib"
 
 meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	-Dc_args="-I$prefix_dir/include" \
-	-Dc_link_args="-L$prefix_dir/lib" \
+	-Dc_link_args="-L$prefix_dir/lib -Wl,--no-undefined" \
 	--prefer-static \
 	--default-library shared \
 	-Dgpl=false \

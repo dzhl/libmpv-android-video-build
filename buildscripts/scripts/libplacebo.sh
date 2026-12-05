@@ -33,3 +33,6 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 
 ninja -C $build -j$cores
 ninja -C $build install
+
+# 将 NDK 静态 C++ 运行时紧跟在 -lplacebo 之后，解决纯 C 链接 libmpv.so 时缺失 __gxx_personality_v0 / std::__ndk1::__itoa 符号，同时不引入 libc++_shared.so 外部依赖
+sed -i 's|-lplacebo|-lplacebo -lc++_static -lc++abi|g' "$prefix_dir/lib/pkgconfig/libplacebo.pc"

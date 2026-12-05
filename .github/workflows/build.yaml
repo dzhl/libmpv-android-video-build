@@ -16,9 +16,21 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build
+  build-abi:
+    name: Build (${{ matrix.abi }})
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            abi: arm64-v8a
+          - arch: armv7l
+            abi: armeabi-v7a
+          - arch: x86
+            abi: x86
+          - arch: x86_64
+            abi: x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,19 +46,33 @@ jobs:
         run: |
           mkdir sdk
           ln -s ${ANDROID_HOME} ./sdk/android-sdk-linux
-      - name: Bundle (full)
+      - name: Bundle (full - ${{ matrix.abi }})
         working-directory: ./buildscripts
         run: |
           sudo chmod +x bundle_full.sh
           find . -name "*.sh" -exec sudo chmod +x {} \;
-          ./bundle_full.sh
-      - name: Upload Artifact
+          ./bundle_full.sh "${{ matrix.arch }}" "${{ matrix.abi }}"
+      - name: Upload ABI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: artifact
-          path: |
-            ./buildscripts/*.jar
-            ./buildscripts/artifacts/**
+          name: full-${{ matrix.abi }}
+          path: ./buildscripts/artifacts/full/
+
+  release:
+    name: Publish Release
+    needs: build-abi
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all ABI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: full-*
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums
+        run: |
+          ls -lh dist/
+          md5sum dist/full-*.jar
       - name: Upload Release
         uses: softprops/action-gh-release@v1
         if: github.ref == 'refs/heads/main'
@@ -55,5 +81,5 @@ jobs:
           prerelease: false
           tag_name: "v1.0.${{ github.run_number }}"
           files: |
-            buildscripts/*.zip
-            buildscripts/artifacts/**
+            dist/full-*.jar
+            dist/debug-symbols-full-*.zip
