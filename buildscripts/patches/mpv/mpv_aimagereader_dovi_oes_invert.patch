@@ -1,0 +1,86 @@
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -20,6 +20,7 @@
+ #include <pthread.h>
+ #include <libplacebo/colorspace.h>
+ #include <libplacebo/renderer.h>
++#include <libplacebo/shaders/colorspace.h>
+ #include <libplacebo/shaders/lut.h>
+ #include <libplacebo/shaders/icc.h>
+ #include <libplacebo/utils/libav.h>
+@@ -195,7 +196,32 @@
+     float corner_rounding;
+ 
+     struct pl_hdr_metadata last_hdr_metadata;
++
++    // Android aimagereader (GL_TEXTURE_EXTERNAL_OES -> IMGFMT_RGB0) Dolby Vision
++    // zero-copy inverse YCbCr->RGB hook state
++    struct pl_hook android_oes_dovi_hook;
++    bool android_oes_dovi_active;
++    struct pl_color_repr android_oes_repr;
+ };
++
++static struct pl_hook_res android_oes_dovi_hook_fn(void *priv,
++                                                   const struct pl_hook_params *params)
++{
++    struct priv *p = priv;
++    if (!p->android_oes_dovi_active ||
++        params->repr.sys != PL_COLOR_SYSTEM_DOLBYVISION)
++        return (struct pl_hook_res) { .output = PL_HOOK_SIG_NONE };
++
++    pl_shader sh = params->sh;
++    pl_shader_encode_color(sh, &p->android_oes_repr);
++    return (struct pl_hook_res) {
++        .output = PL_HOOK_SIG_COLOR,
++        .sh = sh,
++        .repr = params->repr,
++        .color = params->color,
++        .components = params->components,
++    };
++}
+ 
+ static void update_render_options(struct vo *vo);
+ static void update_lut(struct priv *p, struct user_lut *lut);
+@@ -758,6 +784,26 @@
+ 
+     // Set the frame DOVI metadata
+     mp_map_dovi_metadata_to_pl(mpi, frame);
++
++    if (fp->hwdec && mpi->imgfmt == IMGFMT_MEDIACODEC &&
++        par->imgfmt == IMGFMT_RGB0 &&
++        frame->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)
++    {
++        enum pl_color_system oes_sys = mp_csp_to_pl(mpi->params.color.space);
++        enum pl_color_levels oes_levels = mp_levels_to_pl(mpi->params.color.levels);
++        if (!oes_sys || oes_sys == PL_COLOR_SYSTEM_RGB ||
++            oes_sys == PL_COLOR_SYSTEM_DOLBYVISION)
++            oes_sys = PL_COLOR_SYSTEM_BT_2020_NC;
++        if (!oes_levels)
++            oes_levels = PL_COLOR_LEVELS_LIMITED;
++        p->android_oes_repr = (struct pl_color_repr) {
++            .sys = oes_sys,
++            .levels = oes_levels,
++        };
++        p->android_oes_dovi_active = true;
++    } else {
++        p->android_oes_dovi_active = false;
++    }
+ 
+ #ifdef PL_HAVE_LAV_FILM_GRAIN
+     if (mpi->film_grain)
+@@ -2173,6 +2219,14 @@
+     update_icc_opts(p, opts->icc_opts);
+ 
+     pars->params.num_hooks = 0;
++    p->android_oes_dovi_hook = (struct pl_hook) {
++        .stages = PL_HOOK_NATIVE,
++        .input = PL_HOOK_SIG_COLOR,
++        .priv = p,
++        .hook = android_oes_dovi_hook_fn,
++        .signature = 0x4f4d47444f564931ULL,
++    };
++    MP_TARRAY_APPEND(p, p->hooks, pars->params.num_hooks, &p->android_oes_dovi_hook);
+     const struct pl_hook *hook;
+     for (int i = 0; opts->user_shaders && opts->user_shaders[i]; i++) {
+         if ((hook = load_hook(p, opts->user_shaders[i]))) {
