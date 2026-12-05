@@ -41,7 +41,7 @@ dep_lua=()
 dep_shaderc=()
 dep_libiconv=()
 dep_libbluray=(freetype libxml2)
-dep_libplacebo=(shaderc)
+dep_libplacebo=()
 
 if [ -n "${ENCODERS_GPL+x}" ]; then
 	dep_mpv=(ffmpeg libass fftools_ffi libplacebo libbluray libiconv)

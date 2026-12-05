@@ -32,7 +32,7 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
  	-Dlua=disabled \
  	-Dcplayer=false \
  	-Diconv=enabled \
-	-Dvulkan=enabled \
+	-Dvulkan=disabled \
    	-Dlibplacebo=enabled \
  	-Dmanpage-build=disabled
 

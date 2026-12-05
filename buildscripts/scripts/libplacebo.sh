@@ -16,25 +16,20 @@ fi
 
 unset CC CXX
 
-# Android provides Vulkan, but no pkgconfig file
-# you can double-check the version in vk.xml (ctrl+f VK_API_VERSION)
-mkdir -p "$prefix_dir"/lib/pkgconfig
-cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<"END"
-Name: Vulkan
-Description:
-Version: 1.2.0
-Cflags:
-END
-
-# libplacebo uses meson
+# 禁用 Vulkan（规避 Android 7.x 缺 vkGetPhysicalDeviceProperties2 与未链接 libvulkan.so 导致 dlopen 失败），
+# 专注启用 OpenGL ES 后端 + Dolby Vision 重塑着色器，实现 Android 7.1~15 全版本零链接冲突 + vo=gpu-next 杜比支持。
 meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	--prefer-static \
 	--default-library static \
 	--prefix=$prefix_dir \
-	-Dvulkan=enabled \
-	-Dshaderc=enabled \
+	-Dvulkan=disabled \
+	-Dvk-proc-addr=disabled \
+	-Dopengl=enabled \
+	-Ddovi=enabled \
+	-Dshaderc=disabled \
 	-Dglslang=disabled \
-	-Ddemos=false
+	-Ddemos=false \
+	-Dtests=false
 
 ninja -C $build -j$cores
 ninja -C $build install

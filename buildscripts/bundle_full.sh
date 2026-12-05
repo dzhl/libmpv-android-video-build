@@ -25,6 +25,13 @@ cp flavors/full.sh scripts/ffmpeg.sh
 zip -r debug-symbols-full.zip prefix/*/lib
 
 . ./include/depinfo.sh
+LLVM_NM="./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+  if "$LLVM_NM" -u "prefix/$abi/usr/local/lib/libmpv.so" | grep -E " U vk[A-Z]"; then
+    echo "ERROR: libmpv.so ($abi) still has unresolved Vulkan symbols!"
+    exit 1
+  fi
+done
 ./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-all prefix/arm64-v8a/usr/local/lib/libmpv.so
 ./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-all prefix/armeabi-v7a/usr/local/lib/libmpv.so
 ./sdk/android-sdk-linux/ndk/$v_ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-all prefix/x86/usr/local/lib/libmpv.so
