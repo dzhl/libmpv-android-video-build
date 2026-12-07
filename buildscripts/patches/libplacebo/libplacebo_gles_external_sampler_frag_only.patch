@@ -1,0 +1,40 @@
+--- a/src/dispatch.c
++++ b/src/dispatch.c
+@@ -470,6 +470,11 @@
+             };
+ 
+             pl_tex tex = sd->binding.object;
++            if (tex->sampler_type == PL_SAMPLER_EXTERNAL && !gpu->glsl.vulkan) {
++                // Emit samplerExternalOES only in the fragment/main shader, not in
++                // the vertex shader (NVIDIA Tegra GLES rejects unused external samplers in VS).
++                break;
++            }
+             int dims = pl_tex_params_dimension(tex->params);
+             const char *type = types[tex->sampler_type][dims];
+             char prefix = sampler_prefixes[tex->params.format->type];
+@@ -595,6 +600,25 @@
+ 
+     pl_str_builder glsl = dp->tmp[TMP_MAIN];
+     ADD_CAT(glsl, pre);
++
++    if (!gpu->glsl.vulkan) {
++        for (int i = 0; i < sh->descs.num; i++) {
++            const struct pl_shader_desc *sd = &sh->descs.elem[i];
++            const struct pl_desc *desc = &pass_params->descriptors[i];
++            if (desc->type != PL_DESC_SAMPLED_TEX)
++                continue;
++            pl_tex tex = sd->binding.object;
++            if (tex->sampler_type != PL_SAMPLER_EXTERNAL)
++                continue;
++            char prefix = sampler_prefixes[tex->params.format->type];
++            ident_t id = sh_ident_unpack(desc->name);
++            if (gpu->glsl.gles && prefix != ' ') {
++                ADD(glsl, "uniform highp %csamplerExternalOES "$";\n", prefix, id);
++            } else {
++                ADD(glsl, "uniform %csamplerExternalOES "$";\n", prefix, id);
++            }
++        }
++    }
+ 
+     switch(pass_params->type) {
+     case PL_PASS_RASTER: {
