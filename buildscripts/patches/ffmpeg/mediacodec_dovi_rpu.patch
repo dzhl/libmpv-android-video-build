@@ -13,15 +13,17 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  #include "hevc_parse.h"
  #include "hwconfig.h"
  #include "internal.h"
-@@ -56,7 +61,176 @@
+@@ -56,7 +61,412 @@
      int amlogic_mpeg2_api23_workaround;
  
      int use_ndk_codec;
 +
-+#if CONFIG_HEVC_MEDIACODEC_DECODER && CONFIG_DOVI_RPU
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++    H2645Packet hevc_h2645_pkt;
++    int hdr10plus_sei_warned;
++#if CONFIG_DOVI_RPU
 +#define MEDIACODEC_DOVI_QUEUE_SIZE 32
 +    DOVIContext dovi_ctx;
-+    H2645Packet dovi_h2645_pkt;
 +    struct {
 +        int64_t pts;
 +        AVBufferRef *dovi_meta;
@@ -30,9 +32,242 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +    int dovi_queue_pos;
 +    int dovi_has_rpu;
 +#endif
++#endif
  } MediaCodecH264DecContext;
 +
-+#if CONFIG_HEVC_MEDIACODEC_DECODER && CONFIG_DOVI_RPU
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++/* Inspect RBSP bytes (after 2-byte HEVC NAL header) of an SEI NAL for malformed
++ * SMPTE ST 2094-40 (HDR10+) SEI with num_windows == 0 (or truncated < 8 bytes).
++ * Returns:
++ *   0 = clean (no invalid HDR10+ SEI)
++ *   1 = only invalid HDR10+ SEI present (drop entire NAL)
++ *   2 = mixed valid SEI + invalid HDR10+ SEI (rebuild NAL keeping valid SEIs)
++ */
++static int mediacodec_hevc_check_sei_nal(const uint8_t *rbsp, int rbsp_size,
++                                         uint8_t *out_valid_rbsp, int *out_valid_size)
++{
++    int pos = 0;
++    int has_invalid = 0;
++    int has_valid = 0;
++    int out_pos = 0;
++
++    while (pos < rbsp_size) {
++        int msg_start = pos;
++        int payload_type = 0;
++        int payload_size = 0;
++
++        /* RBSP trailing bits (0x80 followed by zero padding) */
++        if (rbsp[pos] == 0x80 && pos == rbsp_size - 1)
++            break;
++        if (rbsp[pos] == 0x80) {
++            int all_zero = 1;
++            for (int k = pos + 1; k < rbsp_size; k++) {
++                if (rbsp[k] != 0x00) {
++                    all_zero = 0;
++                    break;
++                }
++            }
++            if (all_zero)
++                break;
++        }
++
++        while (pos < rbsp_size && rbsp[pos] == 0xFF) {
++            payload_type += 255;
++            pos++;
++        }
++        if (pos >= rbsp_size)
++            break;
++        payload_type += rbsp[pos++];
++
++        while (pos < rbsp_size && rbsp[pos] == 0xFF) {
++            payload_size += 255;
++            pos++;
++        }
++        if (pos >= rbsp_size)
++            break;
++        payload_size += rbsp[pos++];
++
++        if (payload_size < 0 || pos + payload_size > rbsp_size) {
++            /* Truncated SEI message: keep original untouched unless already invalid */
++            if (out_valid_rbsp) {
++                int rem = rbsp_size - msg_start;
++                memcpy(out_valid_rbsp + out_pos, rbsp + msg_start, rem);
++                out_pos += rem;
++            }
++            has_valid = 1;
++            break;
++        }
++
++        {
++            const uint8_t *p = rbsp + pos;
++            int is_invalid_hdr10plus = 0;
++            /* ITU-T T.35 (type 4) + USA (0xB5) + Samsung (0x003C) + ST 2094-40 (0x0001) + app_id (0x04) */
++            if (payload_type == 4 && payload_size >= 6 &&
++                p[0] == 0xB5 &&
++                p[1] == 0x00 && p[2] == 0x3C &&
++                p[3] == 0x00 && p[4] == 0x01 &&
++                p[5] == 0x04) {
++                if (payload_size < 8 || ((p[7] >> 6) & 0x03) == 0) {
++                    is_invalid_hdr10plus = 1;
++                }
++            }
++
++            if (is_invalid_hdr10plus) {
++                has_invalid = 1;
++            } else {
++                has_valid = 1;
++                if (out_valid_rbsp) {
++                    int msg_len = (pos + payload_size) - msg_start;
++                    memcpy(out_valid_rbsp + out_pos, rbsp + msg_start, msg_len);
++                    out_pos += msg_len;
++                }
++            }
++        }
++        pos += payload_size;
++    }
++
++    if (out_valid_size)
++        *out_valid_size = out_pos;
++    if (!has_invalid)
++        return 0;
++    return has_valid ? 2 : 1;
++}
++
++static int mediacodec_write_ebsp(uint8_t *dst, const uint8_t *src, int src_size)
++{
++    int out = 0;
++    int zeros = 0;
++    for (int i = 0; i < src_size; i++) {
++        uint8_t b = src[i];
++        if (zeros >= 2 && b <= 0x03) {
++            dst[out++] = 0x03;
++            zeros = 0;
++        }
++        dst[out++] = b;
++        zeros = (b == 0x00) ? (zeros + 1) : 0;
++    }
++    return out;
++}
++
++static int mediacodec_pkt_may_contain_hevc_sei(const uint8_t *data, int size)
++{
++    for (int i = 0; i + 3 < size; i++) {
++        if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01) {
++            int nal_type = (data[i + 3] >> 1) & 0x3F;
++            if (nal_type == HEVC_NAL_SEI_PREFIX || nal_type == HEVC_NAL_SEI_SUFFIX)
++                return 1;
++        }
++    }
++    return 0;
++}
++
++static void mediacodec_filter_invalid_hdr10plus_sei(AVCodecContext *avctx,
++                                                    MediaCodecH264DecContext *s,
++                                                    AVPacket *pkt)
++{
++    int ret;
++    int need_filter = 0;
++    int max_out_size = 0;
++    AVPacket filtered_pkt = { 0 };
++    uint8_t *dst;
++    int out_pos = 0;
++
++    if (avctx->codec_id != AV_CODEC_ID_HEVC || !pkt || !pkt->data || pkt->size <= 6)
++        return;
++
++    if (!mediacodec_pkt_may_contain_hevc_sei(pkt->data, pkt->size))
++        return;
++
++    ret = ff_h2645_packet_split(&s->hevc_h2645_pkt, pkt->data, pkt->size,
++                                avctx, 0, 0, AV_CODEC_ID_HEVC, 1, 0);
++    if (ret < 0 || s->hevc_h2645_pkt.nb_nals <= 0)
++        return;
++
++    for (int i = 0; i < s->hevc_h2645_pkt.nb_nals; i++) {
++        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
++        if ((nal->type == HEVC_NAL_SEI_PREFIX || nal->type == HEVC_NAL_SEI_SUFFIX) &&
++            nal->size > 2) {
++            int status = mediacodec_hevc_check_sei_nal(nal->data + 2, nal->size - 2, NULL, NULL);
++            if (status != 0) {
++                need_filter = 1;
++                if (status == 2) {
++                    /* worst-case EBSP expansion: 4 startcode + 2 header + 2 * rbsp_size + 2 trailing */
++                    max_out_size += 4 + 2 + nal->size * 2 + 4;
++                }
++                continue;
++            }
++        }
++        max_out_size += 4 + nal->raw_size;
++    }
++
++    if (!need_filter)
++        return;
++
++    if (max_out_size <= 0)
++        return;
++
++    if (av_new_packet(&filtered_pkt, max_out_size) < 0)
++        return;
++
++    dst = filtered_pkt.data;
++    for (int i = 0; i < s->hevc_h2645_pkt.nb_nals; i++) {
++        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
++        if ((nal->type == HEVC_NAL_SEI_PREFIX || nal->type == HEVC_NAL_SEI_SUFFIX) &&
++            nal->size > 2) {
++            int status = mediacodec_hevc_check_sei_nal(nal->data + 2, nal->size - 2, NULL, NULL);
++            if (status == 1) {
++                continue;
++            } else if (status == 2) {
++                uint8_t *tmp_rbsp = av_malloc(nal->size + 1);
++                if (tmp_rbsp) {
++                    int valid_size = 0;
++                    mediacodec_hevc_check_sei_nal(nal->data + 2, nal->size - 2,
++                                                  tmp_rbsp, &valid_size);
++                    if (valid_size > 0) {
++                        tmp_rbsp[valid_size++] = 0x80;
++                        dst[out_pos++] = 0x00;
++                        dst[out_pos++] = 0x00;
++                        dst[out_pos++] = 0x00;
++                        dst[out_pos++] = 0x01;
++                        dst[out_pos++] = nal->data[0];
++                        dst[out_pos++] = nal->data[1];
++                        out_pos += mediacodec_write_ebsp(dst + out_pos, tmp_rbsp, valid_size);
++                    }
++                    av_free(tmp_rbsp);
++                }
++                continue;
++            }
++        }
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x01;
++        memcpy(dst + out_pos, nal->raw_data, nal->raw_size);
++        out_pos += nal->raw_size;
++    }
++
++    if (out_pos <= 0) {
++        av_packet_unref(&filtered_pkt);
++        return;
++    }
++
++    filtered_pkt.size = out_pos;
++    if (av_packet_copy_props(&filtered_pkt, pkt) < 0) {
++        av_packet_unref(&filtered_pkt);
++        return;
++    }
++
++    if (!s->hdr10plus_sei_warned) {
++        s->hdr10plus_sei_warned = 1;
++        av_log(avctx, AV_LOG_WARNING,
++               "Filtered malformed HDR10+ SEI (num_windows=0) before MediaCodec decode\n");
++    }
++
++    av_packet_unref(pkt);
++    av_packet_move_ref(pkt, &filtered_pkt);
++}
++
++#if CONFIG_DOVI_RPU
 +static void mediacodec_dovi_clear_queue(MediaCodecH264DecContext *s)
 +{
 +    for (int i = 0; i < MEDIACODEC_DOVI_QUEUE_SIZE; i++) {
@@ -85,13 +320,13 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +    if (!s->dovi_has_rpu && !mediacodec_pkt_may_contain_dovi_rpu(pkt->data, pkt->size))
 +        return;
 +
-+    ret = ff_h2645_packet_split(&s->dovi_h2645_pkt, pkt->data, pkt->size,
++    ret = ff_h2645_packet_split(&s->hevc_h2645_pkt, pkt->data, pkt->size,
 +                                avctx, 0, 0, AV_CODEC_ID_HEVC, 1, 0);
 +    if (ret < 0)
 +        return;
 +
-+    for (int i = s->dovi_h2645_pkt.nb_nals - 1; i >= 0; i--) {
-+        const H2645NAL *nal = &s->dovi_h2645_pkt.nals[i];
++    for (int i = s->hevc_h2645_pkt.nb_nals - 1; i >= 0; i--) {
++        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
 +        if (nal->type == HEVC_NAL_UNSPEC62 && nal->size > 2 &&
 +            !nal->nuh_layer_id && !nal->temporal_id) {
 +            AVBufferRef *meta_buf = NULL;
@@ -187,23 +422,26 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +    }
 +}
 +#endif
++#endif
  
  static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  {
-@@ -66,6 +240,12 @@
+@@ -66,6 +476,14 @@
      s->ctx = NULL;
  
      av_packet_unref(&s->buffered_pkt);
 +
-+#if CONFIG_HEVC_MEDIACODEC_DECODER && CONFIG_DOVI_RPU
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++    ff_h2645_packet_uninit(&s->hevc_h2645_pkt);
++#if CONFIG_DOVI_RPU
 +    mediacodec_dovi_clear_queue(s);
-+    ff_h2645_packet_uninit(&s->dovi_h2645_pkt);
 +    ff_dovi_ctx_unref(&s->dovi_ctx);
++#endif
 +#endif
  
      return 0;
  }
-@@ -349,6 +529,19 @@
+@@ -349,6 +767,19 @@
          ret = hevc_set_extradata(avctx, format);
          if (ret < 0)
              goto done;
@@ -223,7 +461,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
          break;
  #endif
  #if CONFIG_MPEG2_MEDIACODEC_DECODER
-@@ -456,8 +649,13 @@
+@@ -456,8 +887,13 @@
  
      /* poll for new frame */
      ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, false);
@@ -238,7 +476,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  
      /* feed decoder */
      while (1) {
-@@ -475,6 +673,10 @@
+@@ -475,6 +911,10 @@
                  if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
                      ret == AVERROR(EAGAIN))
                      continue;
@@ -249,7 +487,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
                  return ret;
              }
              s->ctx->current_input_buffer = index;
-@@ -512,12 +714,25 @@
+@@ -512,12 +952,28 @@
              ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
              if (ret < 0)
                  return ret;
@@ -271,13 +509,16 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
          } else if (ret < 0) {
              return ret;
          }
-+#if CONFIG_HEVC_MEDIACODEC_DECODER && CONFIG_DOVI_RPU
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++        mediacodec_filter_invalid_hdr10plus_sei(avctx, s, &s->buffered_pkt);
++#if CONFIG_DOVI_RPU
 +        mediacodec_dovi_parse_pkt(avctx, s, &s->buffered_pkt);
++#endif
 +#endif
      }
  
      return AVERROR(EAGAIN);
-@@ -528,6 +743,11 @@
+@@ -528,6 +984,11 @@
      MediaCodecH264DecContext *s = avctx->priv_data;
  
      av_packet_unref(&s->buffered_pkt);
