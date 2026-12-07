@@ -13,14 +13,19 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  #include "hevc_parse.h"
  #include "hwconfig.h"
  #include "internal.h"
-@@ -56,7 +61,412 @@
+@@ -56,7 +61,509 @@
      int amlogic_mpeg2_api23_workaround;
  
      int use_ndk_codec;
++    char *strip_t35_prefixes;
 +
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
 +    H2645Packet hevc_h2645_pkt;
 +    int hdr10plus_sei_warned;
++    uint32_t observed_t35_prefixes[8];
++    int nb_observed_t35_prefixes;
++    uint32_t stripped_t35_prefixes[8];
++    int nb_stripped_t35_prefixes;
 +#if CONFIG_DOVI_RPU
 +#define MEDIACODEC_DOVI_QUEUE_SIZE 32
 +    DOVIContext dovi_ctx;
@@ -36,15 +41,81 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  } MediaCodecH264DecContext;
 +
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
-+/* Inspect RBSP bytes (after 2-byte HEVC NAL header) of an SEI NAL for malformed
-+ * SMPTE ST 2094-40 (HDR10+) SEI with num_windows == 0 (or truncated < 8 bytes).
++static int mediacodec_t35_prefix_matches(const char *list, uint32_t prefix24)
++{
++    static const char hex_digits[] = "0123456789ABCDEF";
++    char target[6];
++    const char *p = list;
++
++    if (!list || !*list)
++        return 0;
++
++    target[0] = hex_digits[(prefix24 >> 20) & 0xF];
++    target[1] = hex_digits[(prefix24 >> 16) & 0xF];
++    target[2] = hex_digits[(prefix24 >> 12) & 0xF];
++    target[3] = hex_digits[(prefix24 >> 8) & 0xF];
++    target[4] = hex_digits[(prefix24 >> 4) & 0xF];
++    target[5] = hex_digits[prefix24 & 0xF];
++
++    while (*p) {
++        const char *tok_start;
++        int len = 0;
++
++        while (*p && (*p == '+' || *p == '|' || *p == ';' || *p == ',' || *p == ' '))
++            p++;
++        if (!*p)
++            break;
++
++        tok_start = p;
++        while (*p && *p != '+' && *p != '|' && *p != ';' && *p != ',' && *p != ' ') {
++            p++;
++            len++;
++        }
++
++        if (len == 6) {
++            int match = 1;
++            for (int i = 0; i < 6; i++) {
++                char c = tok_start[i];
++                if (c >= 'a' && c <= 'f')
++                    c = (char)(c - 'a' + 'A');
++                if (c != target[i]) {
++                    match = 0;
++                    break;
++                }
++            }
++            if (match)
++                return 1;
++        }
++    }
++    return 0;
++}
++
++static int mediacodec_t35_record_once(uint32_t *arr, int *count, int cap, uint32_t prefix24)
++{
++    for (int i = 0; i < *count; i++) {
++        if (arr[i] == prefix24)
++            return 0;
++    }
++    if (*count < cap) {
++        arr[(*count)++] = prefix24;
++        return 1;
++    }
++    return 0;
++}
++
++/* Inspect RBSP bytes (after 2-byte HEVC NAL header) of an SEI NAL for:
++ *  1) malformed SMPTE ST 2094-40 (HDR10+) SEI with num_windows == 0 (or truncated < 8 bytes),
++ *  2) ITU-T T.35 SEI whose 3-byte (country + provider) prefix is listed in s->strip_t35_prefixes.
 + * Returns:
-+ *   0 = clean (no invalid HDR10+ SEI)
-+ *   1 = only invalid HDR10+ SEI present (drop entire NAL)
-+ *   2 = mixed valid SEI + invalid HDR10+ SEI (rebuild NAL keeping valid SEIs)
++ *   0 = clean (no SEI dropped)
++ *   1 = only dropped SEI present (drop entire NAL)
++ *   2 = mixed kept + dropped SEI (rebuild NAL keeping valid SEIs)
 + */
-+static int mediacodec_hevc_check_sei_nal(const uint8_t *rbsp, int rbsp_size,
-+                                         uint8_t *out_valid_rbsp, int *out_valid_size)
++static int mediacodec_hevc_check_sei_nal(AVCodecContext *avctx,
++                                         MediaCodecH264DecContext *s,
++                                         const uint8_t *rbsp, int rbsp_size,
++                                         uint8_t *out_valid_rbsp, int *out_valid_size,
++                                         int record_events, int *dropped_invalid_hdr10plus)
 +{
 +    int pos = 0;
 +    int has_invalid = 0;
@@ -100,19 +171,42 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +
 +        {
 +            const uint8_t *p = rbsp + pos;
-+            int is_invalid_hdr10plus = 0;
-+            /* ITU-T T.35 (type 4) + USA (0xB5) + Samsung (0x003C) + ST 2094-40 (0x0001) + app_id (0x04) */
-+            if (payload_type == 4 && payload_size >= 6 &&
-+                p[0] == 0xB5 &&
-+                p[1] == 0x00 && p[2] == 0x3C &&
-+                p[3] == 0x00 && p[4] == 0x01 &&
-+                p[5] == 0x04) {
-+                if (payload_size < 8 || ((p[7] >> 6) & 0x03) == 0) {
-+                    is_invalid_hdr10plus = 1;
++            int drop_msg = 0;
++
++            if (payload_type == 4 && payload_size >= 3) {
++                uint32_t prefix24 = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
++
++                /* 1) Always drop malformed HDR10+ (ST 2094-40) with num_windows == 0 */
++                if (payload_size >= 6 &&
++                    p[0] == 0xB5 &&
++                    p[1] == 0x00 && p[2] == 0x3C &&
++                    p[3] == 0x00 && p[4] == 0x01 &&
++                    p[5] == 0x04 &&
++                    (payload_size < 8 || ((p[7] >> 6) & 0x03) == 0)) {
++                    drop_msg = 1;
++                    if (dropped_invalid_hdr10plus)
++                        *dropped_invalid_hdr10plus = 1;
++                } else if (s && s->strip_t35_prefixes &&
++                           mediacodec_t35_prefix_matches(s->strip_t35_prefixes, prefix24)) {
++                    /* 2) Drop T.35 SEI explicitly requested by upper layer for this device */
++                    drop_msg = 1;
++                    if (record_events &&
++                        mediacodec_t35_record_once(s->stripped_t35_prefixes,
++                                                   &s->nb_stripped_t35_prefixes, 8, prefix24)) {
++                        av_log(avctx, AV_LOG_WARNING,
++                               "Stripped T.35 SEI prefix: %06X before MediaCodec decode\n", prefix24);
++                    }
++                } else if (s && record_events) {
++                    /* 3) Report observed T.35 prefix once so upper layer can self-heal on crash */
++                    if (mediacodec_t35_record_once(s->observed_t35_prefixes,
++                                                   &s->nb_observed_t35_prefixes, 8, prefix24)) {
++                        av_log(avctx, AV_LOG_WARNING,
++                               "Observed T.35 SEI prefix: %06X\n", prefix24);
++                    }
 +                }
 +            }
 +
-+            if (is_invalid_hdr10plus) {
++            if (drop_msg) {
 +                has_invalid = 1;
 +            } else {
 +                has_valid = 1;
@@ -167,6 +261,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +{
 +    int ret;
 +    int need_filter = 0;
++    int dropped_invalid_hdr10plus = 0;
 +    int max_out_size = 0;
 +    AVPacket filtered_pkt = { 0 };
 +    uint8_t *dst;
@@ -187,7 +282,8 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
 +        if ((nal->type == HEVC_NAL_SEI_PREFIX || nal->type == HEVC_NAL_SEI_SUFFIX) &&
 +            nal->size > 2) {
-+            int status = mediacodec_hevc_check_sei_nal(nal->data + 2, nal->size - 2, NULL, NULL);
++            int status = mediacodec_hevc_check_sei_nal(avctx, s, nal->data + 2, nal->size - 2,
++                                                       NULL, NULL, 1, &dropped_invalid_hdr10plus);
 +            if (status != 0) {
 +                need_filter = 1;
 +                if (status == 2) {
@@ -214,15 +310,16 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
 +        if ((nal->type == HEVC_NAL_SEI_PREFIX || nal->type == HEVC_NAL_SEI_SUFFIX) &&
 +            nal->size > 2) {
-+            int status = mediacodec_hevc_check_sei_nal(nal->data + 2, nal->size - 2, NULL, NULL);
++            int status = mediacodec_hevc_check_sei_nal(avctx, s, nal->data + 2, nal->size - 2,
++                                                       NULL, NULL, 0, NULL);
 +            if (status == 1) {
 +                continue;
 +            } else if (status == 2) {
 +                uint8_t *tmp_rbsp = av_malloc(nal->size + 1);
 +                if (tmp_rbsp) {
 +                    int valid_size = 0;
-+                    mediacodec_hevc_check_sei_nal(nal->data + 2, nal->size - 2,
-+                                                  tmp_rbsp, &valid_size);
++                    mediacodec_hevc_check_sei_nal(avctx, s, nal->data + 2, nal->size - 2,
++                                                  tmp_rbsp, &valid_size, 0, NULL);
 +                    if (valid_size > 0) {
 +                        tmp_rbsp[valid_size++] = 0x80;
 +                        dst[out_pos++] = 0x00;
@@ -257,7 +354,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +        return;
 +    }
 +
-+    if (!s->hdr10plus_sei_warned) {
++    if (dropped_invalid_hdr10plus && !s->hdr10plus_sei_warned) {
 +        s->hdr10plus_sei_warned = 1;
 +        av_log(avctx, AV_LOG_WARNING,
 +               "Filtered malformed HDR10+ SEI (num_windows=0) before MediaCodec decode\n");
@@ -426,7 +523,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  
  static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  {
-@@ -66,6 +476,14 @@
+@@ -66,6 +573,14 @@
      s->ctx = NULL;
  
      av_packet_unref(&s->buffered_pkt);
@@ -441,7 +538,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  
      return 0;
  }
-@@ -349,6 +767,19 @@
+@@ -349,6 +864,19 @@
          ret = hevc_set_extradata(avctx, format);
          if (ret < 0)
              goto done;
@@ -461,7 +558,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
          break;
  #endif
  #if CONFIG_MPEG2_MEDIACODEC_DECODER
-@@ -456,8 +887,13 @@
+@@ -456,8 +984,13 @@
  
      /* poll for new frame */
      ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, false);
@@ -476,7 +573,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  
      /* feed decoder */
      while (1) {
-@@ -475,6 +911,10 @@
+@@ -475,6 +1008,10 @@
                  if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
                      ret == AVERROR(EAGAIN))
                      continue;
@@ -487,7 +584,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
                  return ret;
              }
              s->ctx->current_input_buffer = index;
-@@ -512,12 +952,28 @@
+@@ -512,12 +1049,28 @@
              ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
              if (ret < 0)
                  return ret;
@@ -518,7 +615,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
      }
  
      return AVERROR(EAGAIN);
-@@ -528,6 +984,11 @@
+@@ -528,6 +1081,11 @@
      MediaCodecH264DecContext *s = avctx->priv_data;
  
      av_packet_unref(&s->buffered_pkt);
@@ -530,3 +627,12 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  
      ff_mediacodec_dec_flush(avctx, s->ctx);
  }
+@@ -552,6 +1110,8 @@
+                      OFFSET(delay_flush), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
+     { "ndk_codec", "Use MediaCodec from NDK",
+                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
++    { "strip_t35_prefixes", "Drop HEVC ITU-T T.35 SEI messages matching '+'-separated 6-hex prefixes",
++                            OFFSET(strip_t35_prefixes), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
+     { NULL }
+ };
+ 
