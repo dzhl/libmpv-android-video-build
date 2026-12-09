@@ -1,248 +1,205 @@
 diff --git a/video/out/vo_mediacodec_embed.c b/video/out/vo_mediacodec_embed.c
-index 08d3866..8891737 100644
+index 985b526..eed0929 100644
 --- a/video/out/vo_mediacodec_embed.c
 +++ b/video/out/vo_mediacodec_embed.c
-@@ -18,17 +18,206 @@
+@@ -18,15 +18,43 @@
  #include <libavcodec/mediacodec.h>
  #include <libavutil/hwcontext.h>
  #include <libavutil/hwcontext_mediacodec.h>
 +#include <pthread.h>
-+#include <stdlib.h>
++#include <stdint.h>
 +#include <string.h>
  
  #include "common/common.h"
  #include "vo.h"
-+#include "sub/osd.h"
  #include "video/mp_image.h"
  #include "video/hwdec.h"
- 
-+typedef void (*mpv_embed_osd_cb)(
-+    void *opaque,
-+    int canvas_w,
-+    int canvas_h,
-+    const uint8_t *rgba,
-+    int stride
-+);
++#include "sub/osd.h"
 +
-+static pthread_mutex_t g_embed_osd_mutex = PTHREAD_MUTEX_INITIALIZER;
++typedef void (*mpv_embed_osd_cb)(void *opaque, int canvas_w, int canvas_h,
++                                 const uint8_t *rgba, int stride);
++
++static pthread_mutex_t g_embed_osd_lock = PTHREAD_MUTEX_INITIALIZER;
 +static mpv_embed_osd_cb g_embed_osd_cb = NULL;
 +static void *g_embed_osd_opaque = NULL;
-+static uint64_t g_embed_osd_generation = 0;
++static uint64_t g_embed_osd_gen = 0;
 +
 +__attribute__((visibility("default")))
 +void mpv_mediacodec_embed_set_osd_callback(mpv_embed_osd_cb cb, void *opaque)
 +{
-+    pthread_mutex_lock(&g_embed_osd_mutex);
++    pthread_mutex_lock(&g_embed_osd_lock);
 +    g_embed_osd_cb = cb;
 +    g_embed_osd_opaque = opaque;
-+    g_embed_osd_generation++;
-+    pthread_mutex_unlock(&g_embed_osd_mutex);
++    g_embed_osd_gen++;
++    pthread_mutex_unlock(&g_embed_osd_lock);
 +}
-+
+ 
  struct priv {
      struct mp_image *next_image;
      struct mp_hwdec_ctx hwctx;
-+    int video_w;
-+    int video_h;
-+    int osd_w;
-+    int osd_h;
-+    uint8_t *osd_rgba;
-+    int64_t last_osd_change_id;
-+    uint64_t last_osd_generation;
-+    bool osd_had_content;
++    uint8_t *osd_buf;
++    int osd_buf_w;
++    int osd_buf_h;
++    int last_osd_change_id;
++    uint64_t last_osd_gen;
++    bool last_osd_had_content;
  };
  
-+static void compute_osd_canvas_size(int video_w, int video_h, int *out_w, int *out_h)
-+{
-+    int w = video_w > 0 ? video_w : 1280;
-+    int h = video_h > 0 ? video_h : 720;
-+    const int max_w = 1280;
-+    const int max_h = 720;
-+    if (w > max_w || h > max_h) {
-+        double sx = (double)max_w / (double)w;
-+        double sy = (double)max_h / (double)h;
-+        double s = sx < sy ? sx : sy;
-+        w = (int)(w * s + 0.5);
-+        h = (int)(h * s + 0.5);
-+    }
-+    w = (w + 1) & ~1;
-+    h = (h + 1) & ~1;
-+    if (w < 320) w = 320;
-+    if (h < 180) h = 180;
-+    *out_w = w;
-+    *out_h = h;
-+}
-+
-+static void blend_bgra_part_to_rgba(
-+    uint8_t *dst_canvas, int canvas_w, int canvas_h,
-+    const struct sub_bitmap *part)
-+{
-+    if (!part || !part->bitmap || part->w <= 0 || part->h <= 0)
-+        return;
-+    int dw = part->dw > 0 ? part->dw : part->w;
-+    int dh = part->dh > 0 ? part->dh : part->h;
-+    if (dw <= 0 || dh <= 0)
-+        return;
-+
-+    int x0 = part->x < 0 ? 0 : part->x;
-+    int y0 = part->y < 0 ? 0 : part->y;
-+    int x1 = part->x + dw;
-+    int y1 = part->y + dh;
-+    if (x1 > canvas_w) x1 = canvas_w;
-+    if (y1 > canvas_h) y1 = canvas_h;
-+    if (x0 >= x1 || y0 >= y1)
-+        return;
-+
-+    const uint8_t *src_base = (const uint8_t *)part->bitmap;
-+    for (int dy = y0; dy < y1; dy++) {
-+        int sy = (dh == part->h) ? (dy - part->y) : ((dy - part->y) * part->h) / dh;
-+        if (sy < 0) sy = 0;
-+        if (sy >= part->h) sy = part->h - 1;
-+        const uint8_t *src_row = src_base + (size_t)sy * (size_t)part->stride;
-+        uint8_t *dst_row = dst_canvas + (size_t)dy * (size_t)canvas_w * 4;
-+        for (int dx = x0; dx < x1; dx++) {
-+            int sx = (dw == part->w) ? (dx - part->x) : ((dx - part->x) * part->w) / dw;
-+            if (sx < 0) sx = 0;
-+            if (sx >= part->w) sx = part->w - 1;
-+            const uint8_t *sp = src_row + (size_t)sx * 4;
-+            uint8_t sa = sp[3];
-+            if (sa == 0)
-+                continue;
-+            uint8_t sr = sp[2];
-+            uint8_t sg = sp[1];
-+            uint8_t sb = sp[0];
-+            uint8_t *dp = dst_row + (size_t)dx * 4;
-+            if (sa == 255 || dp[3] == 0) {
-+                dp[0] = sr;
-+                dp[1] = sg;
-+                dp[2] = sb;
-+                dp[3] = sa;
-+            } else {
-+                uint32_t inv_a = 255u - sa;
-+                dp[0] = (uint8_t)(sr + ((uint32_t)dp[0] * inv_a + 127u) / 255u);
-+                dp[1] = (uint8_t)(sg + ((uint32_t)dp[1] * inv_a + 127u) / 255u);
-+                dp[2] = (uint8_t)(sb + ((uint32_t)dp[2] * inv_a + 127u) / 255u);
-+                dp[3] = (uint8_t)(sa + ((uint32_t)dp[3] * inv_a + 127u) / 255u);
-+            }
-+        }
-+    }
-+}
-+
-+static void render_embed_osd_if_needed(struct vo *vo, struct vo_frame *frame)
+ static AVBufferRef *create_mediacodec_device_ref(struct vo *vo)
+@@ -76,6 +104,133 @@ static void flip_page(struct vo *vo)
+     mp_image_unrefp(&p->next_image);
+ }
+ 
++static void render_embed_osd(struct vo *vo, struct mp_image *mpi)
 +{
 +    struct priv *p = vo->priv;
 +    if (!vo->osd)
 +        return;
 +
-+    pthread_mutex_lock(&g_embed_osd_mutex);
++    pthread_mutex_lock(&g_embed_osd_lock);
 +    mpv_embed_osd_cb cb = g_embed_osd_cb;
 +    void *opaque = g_embed_osd_opaque;
-+    uint64_t gen = g_embed_osd_generation;
-+    if (!cb) {
-+        pthread_mutex_unlock(&g_embed_osd_mutex);
-+        return;
-+    }
++    uint64_t gen = g_embed_osd_gen;
++    pthread_mutex_unlock(&g_embed_osd_lock);
 +
-+    int cw = 0, ch = 0;
-+    compute_osd_canvas_size(p->video_w, p->video_h, &cw, &ch);
-+    if (cw != p->osd_w || ch != p->osd_h || !p->osd_rgba) {
-+        free(p->osd_rgba);
-+        p->osd_rgba = (uint8_t *)malloc((size_t)cw * (size_t)ch * 4);
-+        p->osd_w = cw;
-+        p->osd_h = ch;
-+        p->last_osd_change_id = -1;
-+    }
-+    if (!p->osd_rgba) {
-+        pthread_mutex_unlock(&g_embed_osd_mutex);
++    if (!cb)
 +        return;
++
++    int vw = (mpi && mpi->w > 0) ? mpi->w : 1280;
++    int vh = (mpi && mpi->h > 0) ? mpi->h : 720;
++    int cw = vw;
++    int ch = vh;
++    if (cw > 1280 || ch > 720) {
++        double sx = 1280.0 / cw;
++        double sy = 720.0 / ch;
++        double s = sx < sy ? sx : sy;
++        cw = (int)(cw * s);
++        ch = (int)(ch * s);
 +    }
++    if (cw < 2) cw = 2;
++    if (ch < 2) ch = 2;
++    cw &= ~1;
++    ch &= ~1;
 +
 +    struct mp_osd_res res = {
-+        .w = p->osd_w,
-+        .h = p->osd_h,
++        .w = cw,
++        .h = ch,
 +        .display_par = 1.0,
 +    };
-+    static const bool formats[SUBBITMAP_COUNT] = {
-+        [SUBBITMAP_BGRA] = true,
-+    };
-+    double pts = (frame && frame->current) ? frame->current->pts : MP_NOPTS_VALUE;
++    bool formats[SUBBITMAP_COUNT] = {0};
++    formats[SUBBITMAP_BGRA] = true;
++    double pts = mpi ? mpi->pts : 0.0;
++
 +    struct sub_bitmap_list *list = osd_render(vo->osd, res, pts, OSD_DRAW_SUB_ONLY, formats);
-+    if (!list) {
-+        pthread_mutex_unlock(&g_embed_osd_mutex);
++    if (!list)
++        return;
++
++    bool has_content = list->num_items > 0;
++    if (list->change_id == p->last_osd_change_id &&
++        gen == p->last_osd_gen &&
++        cw == p->osd_buf_w && ch == p->osd_buf_h &&
++        has_content == p->last_osd_had_content) {
++        talloc_free(list);
 +        return;
 +    }
 +
-+    bool gen_changed = (gen != p->last_osd_generation);
-+    if (list->change_id == p->last_osd_change_id && !gen_changed) {
-+        talloc_free(list);
-+        pthread_mutex_unlock(&g_embed_osd_mutex);
-+        return;
-+    }
 +    p->last_osd_change_id = list->change_id;
-+    p->last_osd_generation = gen;
++    p->last_osd_gen = gen;
++    p->last_osd_had_content = has_content;
 +
-+    if (list->num_items == 0) {
-+        if (p->osd_had_content || gen_changed) {
-+            cb(opaque, p->osd_w, p->osd_h, NULL, 0);
-+            p->osd_had_content = false;
-+        }
++    if (!has_content) {
++        cb(opaque, cw, ch, NULL, 0);
 +        talloc_free(list);
-+        pthread_mutex_unlock(&g_embed_osd_mutex);
 +        return;
 +    }
 +
-+    memset(p->osd_rgba, 0, (size_t)p->osd_w * (size_t)p->osd_h * 4);
++    size_t stride = (size_t)cw * 4;
++    size_t need = stride * (size_t)ch;
++    if (!p->osd_buf || p->osd_buf_w != cw || p->osd_buf_h != ch) {
++        talloc_free(p->osd_buf);
++        p->osd_buf = talloc_size(p, need);
++        p->osd_buf_w = cw;
++        p->osd_buf_h = ch;
++    }
++    if (!p->osd_buf) {
++        talloc_free(list);
++        return;
++    }
++    memset(p->osd_buf, 0, need);
++
 +    for (int i = 0; i < list->num_items; i++) {
-+        struct sub_bitmaps *imgs = list->items[i];
-+        if (!imgs || imgs->format != SUBBITMAP_BGRA)
++        struct sub_bitmaps *sb = list->items[i];
++        if (!sb || sb->format != SUBBITMAP_BGRA)
 +            continue;
-+        for (int j = 0; j < imgs->num_parts; j++) {
-+            blend_bgra_part_to_rgba(p->osd_rgba, p->osd_w, p->osd_h, &imgs->parts[j]);
++        for (int j = 0; j < sb->num_parts; j++) {
++            const struct sub_bitmap *part = &sb->parts[j];
++            if (!part->bitmap || part->w <= 0 || part->h <= 0)
++                continue;
++            int dx0 = part->x;
++            int dy0 = part->y;
++            int dw = part->dw > 0 ? part->dw : part->w;
++            int dh = part->dh > 0 ? part->dh : part->h;
++            for (int y = 0; y < dh; y++) {
++                int dy = dy0 + y;
++                if (dy < 0 || dy >= ch)
++                    continue;
++                int sy = (dh == part->h) ? y : (y * part->h) / dh;
++                const uint8_t *src_row = (const uint8_t *)part->bitmap + (size_t)sy * part->stride;
++                uint8_t *dst_row = p->osd_buf + (size_t)dy * stride;
++                for (int x = 0; x < dw; x++) {
++                    int dx = dx0 + x;
++                    if (dx < 0 || dx >= cw)
++                        continue;
++                    int sx = (dw == part->w) ? x : (x * part->w) / dw;
++                    const uint8_t *sp = src_row + sx * 4;
++                    uint8_t *dp = dst_row + dx * 4;
++                    uint8_t sb_b = sp[0], sb_g = sp[1], sb_r = sp[2], sb_a = sp[3];
++                    if (sb_a == 0)
++                        continue;
++                    if (sb_a == 255 || dp[3] == 0) {
++                        dp[0] = sb_r;
++                        dp[1] = sb_g;
++                        dp[2] = sb_b;
++                        dp[3] = sb_a;
++                    } else {
++                        unsigned inv = 255 - sb_a;
++                        dp[0] = (uint8_t)(sb_r + (dp[0] * inv + 127) / 255);
++                        dp[1] = (uint8_t)(sb_g + (dp[1] * inv + 127) / 255);
++                        dp[2] = (uint8_t)(sb_b + (dp[2] * inv + 127) / 255);
++                        dp[3] = (uint8_t)(sb_a + (dp[3] * inv + 127) / 255);
++                    }
++                }
++            }
 +        }
 +    }
-+    p->osd_had_content = true;
-+    cb(opaque, p->osd_w, p->osd_h, p->osd_rgba, p->osd_w * 4);
++
++    cb(opaque, cw, ch, p->osd_buf, (int)stride);
 +    talloc_free(list);
-+    pthread_mutex_unlock(&g_embed_osd_mutex);
 +}
 +
- static AVBufferRef *create_mediacodec_device_ref(struct vo *vo)
+ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
  {
-     AVBufferRef *device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_MEDIACODEC);
-@@ -86,6 +275,8 @@ static void draw_frame(struct vo *vo, struct vo_frame *frame)
+     struct priv *p = vo->priv;
+@@ -86,6 +241,7 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
  
      talloc_free(p->next_image);
      p->next_image = mpi;
-+
-+    render_embed_osd_if_needed(vo, frame);
++    render_embed_osd(vo, frame->current);
+     return VO_TRUE;
  }
  
- static int query_format(struct vo *vo, int format)
-@@ -100,12 +291,27 @@ static int control(struct vo *vo, uint32_t request, void *data)
- 
- static int reconfig(struct vo *vo, struct mp_image_params *params)
- {
-+    struct priv *p = vo->priv;
-+    if (params) {
-+        p->video_w = params->w;
-+        p->video_h = params->h;
-+        p->last_osd_change_id = -1;
-+    }
-     return 0;
- }
- 
+@@ -107,6 +263,14 @@ static int reconfig(struct vo *vo, struct mp_image_params *params)
  static void uninit(struct vo *vo)
  {
      struct priv *p = vo->priv;
-+    pthread_mutex_lock(&g_embed_osd_mutex);
-+    if (p->osd_had_content && g_embed_osd_cb) {
-+        g_embed_osd_cb(g_embed_osd_opaque, p->osd_w, p->osd_h, NULL, 0);
-+        p->osd_had_content = false;
-+    }
-+    pthread_mutex_unlock(&g_embed_osd_mutex);
-+
-+    free(p->osd_rgba);
-+    p->osd_rgba = NULL;
++    pthread_mutex_lock(&g_embed_osd_lock);
++    mpv_embed_osd_cb cb = g_embed_osd_cb;
++    void *opaque = g_embed_osd_opaque;
++    pthread_mutex_unlock(&g_embed_osd_lock);
++    if (cb && p->last_osd_had_content)
++        cb(opaque, p->osd_buf_w, p->osd_buf_h, NULL, 0);
++    talloc_free(p->osd_buf);
++    p->osd_buf = NULL;
      mp_image_unrefp(&p->next_image);
  
      hwdec_devices_remove(vo->hwdec_devs, &p->hwctx);

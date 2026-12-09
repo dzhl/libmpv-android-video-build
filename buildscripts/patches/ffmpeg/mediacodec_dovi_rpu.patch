@@ -1,7 +1,8 @@
 diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 83ed965..381b6b7 100644
 --- a/libavcodec/mediacodecdec.c
 +++ b/libavcodec/mediacodecdec.c
-@@ -37,6 +37,11 @@
+@@ -38,6 +38,11 @@
  #include "decode.h"
  #include "h264_parse.h"
  #include "h264_ps.h"
@@ -9,14 +10,14 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +#include "libavutil/mathematics.h"
 +#include "dovi_rpu.h"
 +#include "h2645_parse.h"
-+#include "hevc.h"
- #include "hevc_parse.h"
++#include "hevc/hevc.h"
+ #include "hevc/parse.h"
+ #include "hevc/sei.h"
  #include "hwconfig.h"
- #include "internal.h"
-@@ -56,7 +61,509 @@
-     int amlogic_mpeg2_api23_workaround;
- 
+@@ -60,8 +65,523 @@ typedef struct MediaCodecH264DecContext {
      int use_ndk_codec;
+     // Ref. MediaFormat KEY_OPERATING_RATE
+     int operating_rate;
 +    char *strip_t35_prefixes;
 +
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
@@ -39,6 +40,26 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +#endif
 +#endif
  } MediaCodecH264DecContext;
+ 
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++    H2645Packet hevc_h2645_pkt;
++    int hdr10plus_sei_warned;
++    uint32_t observed_t35_prefixes[8];
++    int nb_observed_t35_prefixes;
++    uint32_t stripped_t35_prefixes[8];
++    int nb_stripped_t35_prefixes;
++#if CONFIG_DOVI_RPU
++#define MEDIACODEC_DOVI_QUEUE_SIZE 32
++    DOVIContext dovi_ctx;
++    struct {
++        int64_t pts;
++        AVBufferRef *dovi_meta;
++        AVBufferRef *rpu_buf;
++    } dovi_queue[MEDIACODEC_DOVI_QUEUE_SIZE];
++    int dovi_queue_pos;
++    int dovi_has_rpu;
++#endif
++#endif
 +
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
 +static int mediacodec_t35_prefix_matches(const char *list, uint32_t prefix24)
@@ -274,7 +295,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +        return;
 +
 +    ret = ff_h2645_packet_split(&s->hevc_h2645_pkt, pkt->data, pkt->size,
-+                                avctx, 0, 0, AV_CODEC_ID_HEVC, 1, 0);
++                                avctx, 0, AV_CODEC_ID_HEVC, H2645_FLAG_SMALL_PADDING);
 +    if (ret < 0 || s->hevc_h2645_pkt.nb_nals <= 0)
 +        return;
 +
@@ -412,13 +433,13 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +
 +    sd = av_packet_get_side_data(pkt, AV_PKT_DATA_DOVI_CONF, &sd_size);
 +    if (sd && sd_size >= sizeof(AVDOVIDecoderConfigurationRecord))
-+        ff_dovi_update_cfg(&s->dovi_ctx, (const AVDOVIDecoderConfigurationRecord *)sd);
++        s->dovi_ctx.cfg = *(const AVDOVIDecoderConfigurationRecord *)sd;
 +
 +    if (!s->dovi_has_rpu && !mediacodec_pkt_may_contain_dovi_rpu(pkt->data, pkt->size))
 +        return;
 +
 +    ret = ff_h2645_packet_split(&s->hevc_h2645_pkt, pkt->data, pkt->size,
-+                                avctx, 0, 0, AV_CODEC_ID_HEVC, 1, 0);
++                                avctx, 0, AV_CODEC_ID_HEVC, H2645_FLAG_SMALL_PADDING);
 +    if (ret < 0)
 +        return;
 +
@@ -431,27 +452,20 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +            AVDOVIMetadata *dovi = NULL;
 +            size_t dovi_size = 0;
 +
-+            if (ff_dovi_rpu_parse(&s->dovi_ctx, nal->data + 2, nal->size - 2) < 0)
++            if (ff_dovi_rpu_parse(&s->dovi_ctx, nal->data + 2, nal->size - 2,
++                                  avctx->err_recognition) < 0)
 +                break;
-+            if (!s->dovi_ctx.mapping || !s->dovi_ctx.color)
-+                break;
-+
-+            dovi = av_dovi_metadata_alloc(&dovi_size);
-+            if (!dovi)
-+                break;
++            {
++                int msz = ff_dovi_get_metadata(&s->dovi_ctx, &dovi);
++                if (msz <= 0 || !dovi)
++                    break;
++                dovi_size = (size_t)msz;
++            }
 +            meta_buf = av_buffer_create((uint8_t *)dovi, dovi_size, NULL, NULL, 0);
 +            if (!meta_buf) {
 +                av_free(dovi);
 +                break;
 +            }
-+#define MC_DOVI_COPY(t, a, b, last) memcpy(a, b, offsetof(t, last) + sizeof((b)->last))
-+            MC_DOVI_COPY(AVDOVIRpuDataHeader, av_dovi_get_header(dovi),
-+                         &s->dovi_ctx.header, disable_residual_flag);
-+            MC_DOVI_COPY(AVDOVIDataMapping, av_dovi_get_mapping(dovi),
-+                         s->dovi_ctx.mapping, nlq[2].linear_deadzone_threshold);
-+            MC_DOVI_COPY(AVDOVIColorMetadata, av_dovi_get_color(dovi),
-+                         s->dovi_ctx.color, source_diagonal);
-+#undef MC_DOVI_COPY
 +
 +            if (nal->raw_size > 2) {
 +                rpu_buf = av_buffer_alloc(nal->raw_size - 2);
@@ -519,15 +533,15 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +    }
 +}
 +#endif
-+#endif
- 
++
++
  static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  {
-@@ -66,6 +573,14 @@
-     s->ctx = NULL;
+     MediaCodecH264DecContext *s = avctx->priv_data;
+@@ -71,6 +591,14 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  
      av_packet_unref(&s->buffered_pkt);
-+
+ 
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
 +    ff_h2645_packet_uninit(&s->hevc_h2645_pkt);
 +#if CONFIG_DOVI_RPU
@@ -535,10 +549,11 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +    ff_dovi_ctx_unref(&s->dovi_ctx);
 +#endif
 +#endif
- 
++
      return 0;
  }
-@@ -349,6 +864,19 @@
+ 
+@@ -353,6 +881,18 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
          ret = hevc_set_extradata(avctx, format);
          if (ret < 0)
              goto done;
@@ -548,8 +563,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
 +        for (int i = 0; i < avctx->nb_coded_side_data; i++) {
 +            if (avctx->coded_side_data[i].type == AV_PKT_DATA_DOVI_CONF &&
 +                avctx->coded_side_data[i].size >= sizeof(AVDOVIDecoderConfigurationRecord)) {
-+                ff_dovi_update_cfg(&s->dovi_ctx,
-+                    (const AVDOVIDecoderConfigurationRecord *)avctx->coded_side_data[i].data);
++                s->dovi_ctx.cfg = *(const AVDOVIDecoderConfigurationRecord *)avctx->coded_side_data[i].data;
 +                s->dovi_has_rpu = 1;
 +                break;
 +            }
@@ -558,7 +572,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
          break;
  #endif
  #if CONFIG_MPEG2_MEDIACODEC_DECODER
-@@ -456,8 +984,13 @@
+@@ -504,8 +1044,13 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
  
      /* poll for new frame */
      ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, false);
@@ -573,7 +587,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
  
      /* feed decoder */
      while (1) {
-@@ -475,6 +1008,10 @@
+@@ -523,6 +1068,10 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
                  if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
                      ret == AVERROR(EAGAIN))
                      continue;
@@ -584,7 +598,7 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
                  return ret;
              }
              s->ctx->current_input_buffer = index;
-@@ -512,12 +1049,28 @@
+@@ -560,12 +1109,28 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
              ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
              if (ret < 0)
                  return ret;
@@ -615,22 +629,22 @@ diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
      }
  
      return AVERROR(EAGAIN);
-@@ -528,6 +1081,11 @@
-     MediaCodecH264DecContext *s = avctx->priv_data;
+@@ -577,6 +1142,11 @@ static void mediacodec_decode_flush(AVCodecContext *avctx)
  
      av_packet_unref(&s->buffered_pkt);
-+
+ 
 +#if CONFIG_HEVC_MEDIACODEC_DECODER && CONFIG_DOVI_RPU
 +    ff_dovi_ctx_flush(&s->dovi_ctx);
 +    mediacodec_dovi_clear_queue(s);
 +#endif
- 
++
      ff_mediacodec_dec_flush(avctx, s->ctx);
  }
-@@ -552,6 +1110,8 @@
-                      OFFSET(delay_flush), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
-     { "ndk_codec", "Use MediaCodec from NDK",
+ 
+@@ -602,6 +1172,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                     OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
+     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
+             OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
 +    { "strip_t35_prefixes", "Drop HEVC ITU-T T.35 SEI messages matching '+'-separated 6-hex prefixes",
 +                            OFFSET(strip_t35_prefixes), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
      { NULL }

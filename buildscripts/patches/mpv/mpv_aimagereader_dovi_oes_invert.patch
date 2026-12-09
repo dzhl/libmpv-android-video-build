@@ -1,58 +1,25 @@
 diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+index 2d95eb8..fcc575c 100644
 --- a/video/out/vo_gpu_next.c
 +++ b/video/out/vo_gpu_next.c
-@@ -20,6 +20,7 @@
- #include <pthread.h>
+@@ -23,6 +23,7 @@
  #include <libplacebo/colorspace.h>
+ #include <libplacebo/options.h>
  #include <libplacebo/renderer.h>
 +#include <libplacebo/shaders/colorspace.h>
  #include <libplacebo/shaders/lut.h>
  #include <libplacebo/shaders/icc.h>
  #include <libplacebo/utils/libav.h>
-@@ -195,7 +196,32 @@
-     float corner_rounding;
+@@ -753,6 +754,26 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex, const struct pl_source_frame *src
+     // Update chroma location, must be done after initializing planes
+     pl_frame_set_chroma_location(frame, par.chroma_location);
  
-     struct pl_hdr_metadata last_hdr_metadata;
-+
-+    // Android aimagereader (GL_TEXTURE_EXTERNAL_OES -> IMGFMT_RGB0) Dolby Vision
-+    // zero-copy inverse YCbCr->RGB hook state
-+    struct pl_hook android_oes_dovi_hook;
-+    bool android_oes_dovi_active;
-+    struct pl_color_repr android_oes_repr;
- };
-+
-+static struct pl_hook_res android_oes_dovi_hook_fn(void *priv,
-+                                                   const struct pl_hook_params *params)
-+{
-+    struct priv *p = priv;
-+    if (!p->android_oes_dovi_active ||
-+        params->repr.sys != PL_COLOR_SYSTEM_DOLBYVISION)
-+        return (struct pl_hook_res) { .output = PL_HOOK_SIG_NONE };
-+
-+    pl_shader sh = params->sh;
-+    pl_shader_encode_color(sh, &p->android_oes_repr);
-+    return (struct pl_hook_res) {
-+        .output = PL_HOOK_SIG_COLOR,
-+        .sh = sh,
-+        .repr = params->repr,
-+        .color = params->color,
-+        .components = params->components,
-+    };
-+}
- 
- static void update_render_options(struct vo *vo);
- static void update_lut(struct priv *p, struct user_lut *lut);
-@@ -758,6 +784,26 @@
- 
-     // Set the frame DOVI metadata
-     mp_map_dovi_metadata_to_pl(mpi, frame);
-+
 +    if (fp->hwdec && mpi->imgfmt == IMGFMT_MEDIACODEC &&
-+        par->imgfmt == IMGFMT_RGB0 &&
++        par.imgfmt == IMGFMT_RGB0 &&
 +        frame->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)
 +    {
-+        enum pl_color_system oes_sys = mp_csp_to_pl(mpi->params.color.space);
-+        enum pl_color_levels oes_levels = mp_levels_to_pl(mpi->params.color.levels);
++        enum pl_color_system oes_sys = mpi->params.repr.sys;
++        enum pl_color_levels oes_levels = mpi->params.repr.levels;
 +        if (!oes_sys || oes_sys == PL_COLOR_SYSTEM_RGB ||
 +            oes_sys == PL_COLOR_SYSTEM_DOLBYVISION)
 +            oes_sys = PL_COLOR_SYSTEM_BT_2020_NC;
@@ -66,10 +33,11 @@ diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
 +    } else {
 +        p->android_oes_dovi_active = false;
 +    }
- 
- #ifdef PL_HAVE_LAV_FILM_GRAIN
++
      if (mpi->film_grain)
-@@ -2173,6 +2219,14 @@
+         pl_film_grain_from_av(&frame->film_grain, (AVFilmGrainParams *) mpi->film_grain->data);
+ 
+@@ -2616,6 +2637,14 @@ AV_NOWARN_DEPRECATED(
      update_icc_opts(p, opts->icc_opts);
  
      pars->params.num_hooks = 0;
