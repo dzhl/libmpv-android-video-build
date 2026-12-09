@@ -33,7 +33,6 @@ meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
  	-Dcplayer=false \
  	-Diconv=enabled \
 	-Dvulkan=disabled \
-   	-Dlibplacebo=enabled \
  	-Dmanpage-build=disabled
 
 ninja -C $build -j$cores
