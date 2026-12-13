@@ -22,15 +22,17 @@ index 83ed965..96f285e 100644
  #include "hevc/parse.h"
  #include "hevc/sei.h"
  #include "hwconfig.h"
-@@ -60,8 +66,524 @@ typedef struct MediaCodecH264DecContext {
+@@ -60,8 +66,578 @@ typedef struct MediaCodecH264DecContext {
      int use_ndk_codec;
      // Ref. MediaFormat KEY_OPERATING_RATE
      int operating_rate;
 +    char *strip_t35_prefixes;
++    int strip_dovi_rpu;
 +
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
 +    H2645Packet hevc_h2645_pkt;
 +    int hdr10plus_sei_warned;
++    int dovi_rpu_stripped_logged;
 +    uint32_t observed_t35_prefixes[8];
 +    int nb_observed_t35_prefixes;
 +    uint32_t stripped_t35_prefixes[8];
@@ -49,26 +51,6 @@ index 83ed965..96f285e 100644
 +#endif
  } MediaCodecH264DecContext;
  
-+#if CONFIG_HEVC_MEDIACODEC_DECODER
-+    H2645Packet hevc_h2645_pkt;
-+    int hdr10plus_sei_warned;
-+    uint32_t observed_t35_prefixes[8];
-+    int nb_observed_t35_prefixes;
-+    uint32_t stripped_t35_prefixes[8];
-+    int nb_stripped_t35_prefixes;
-+#if CONFIG_DOVI_RPUDEC
-+#define MEDIACODEC_DOVI_QUEUE_SIZE 32
-+    DOVIContext dovi_ctx;
-+    struct {
-+        int64_t pts;
-+        AVBufferRef *dovi_meta;
-+        AVBufferRef *rpu_buf;
-+    } dovi_queue[MEDIACODEC_DOVI_QUEUE_SIZE];
-+    int dovi_queue_pos;
-+    int dovi_has_rpu;
-+#endif
-+#endif
-+
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
 +static int mediacodec_t35_prefix_matches(const char *list, uint32_t prefix24)
 +{
@@ -393,6 +375,90 @@ index 83ed965..96f285e 100644
 +    av_packet_move_ref(pkt, &filtered_pkt);
 +}
 +
++static int mediacodec_pkt_may_contain_dovi_rpu(const uint8_t *data, int size)
++{
++    /* Fast scan for Annex-B start code + HEVC NAL type 62 (0x00 0x00 0x01 0x7C) */
++    for (int i = 0; i + 3 < size; i++) {
++        if (data[i] == 0x00 && data[i + 1] == 0x00 &&
++            data[i + 2] == 0x01 && (data[i + 3] & 0x7E) == (HEVC_NAL_UNSPEC62 << 1)) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static void mediacodec_strip_hevc_dovi_rpu(AVCodecContext *avctx,
++                                           MediaCodecH264DecContext *s,
++                                           AVPacket *pkt)
++{
++    int ret;
++    int has_rpu = 0;
++    int max_out_size = 0;
++    AVPacket filtered_pkt = { 0 };
++    uint8_t *dst;
++    int out_pos = 0;
++
++    if (!s->strip_dovi_rpu || avctx->codec_id != AV_CODEC_ID_HEVC ||
++        !pkt || !pkt->data || pkt->size <= 6)
++        return;
++
++    if (!mediacodec_pkt_may_contain_dovi_rpu(pkt->data, pkt->size))
++        return;
++
++    ret = ff_h2645_packet_split(&s->hevc_h2645_pkt, pkt->data, pkt->size,
++                                avctx, 0, AV_CODEC_ID_HEVC, H2645_FLAG_SMALL_PADDING);
++    if (ret < 0 || s->hevc_h2645_pkt.nb_nals <= 0)
++        return;
++
++    for (int i = 0; i < s->hevc_h2645_pkt.nb_nals; i++) {
++        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
++        if (nal->type == HEVC_NAL_UNSPEC62) {
++            has_rpu = 1;
++            continue;
++        }
++        max_out_size += 4 + nal->raw_size;
++    }
++
++    if (!has_rpu || max_out_size <= 0)
++        return;
++
++    if (av_new_packet(&filtered_pkt, max_out_size) < 0)
++        return;
++
++    dst = filtered_pkt.data;
++    for (int i = 0; i < s->hevc_h2645_pkt.nb_nals; i++) {
++        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
++        if (nal->type == HEVC_NAL_UNSPEC62)
++            continue;
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x01;
++        memcpy(dst + out_pos, nal->raw_data, nal->raw_size);
++        out_pos += nal->raw_size;
++    }
++
++    if (out_pos <= 0) {
++        av_packet_unref(&filtered_pkt);
++        return;
++    }
++
++    filtered_pkt.size = out_pos;
++    if (av_packet_copy_props(&filtered_pkt, pkt) < 0) {
++        av_packet_unref(&filtered_pkt);
++        return;
++    }
++
++    if (!s->dovi_rpu_stripped_logged) {
++        s->dovi_rpu_stripped_logged = 1;
++        av_log(avctx, AV_LOG_WARNING,
++               "Stripped HEVC Dolby Vision RPU NAL (type 62) before MediaCodec decode\n");
++    }
++
++    av_packet_unref(pkt);
++    av_packet_move_ref(pkt, &filtered_pkt);
++}
++
 +#if CONFIG_DOVI_RPUDEC
 +static void mediacodec_dovi_clear_queue(MediaCodecH264DecContext *s)
 +{
@@ -414,18 +480,6 @@ index 83ed965..96f285e 100644
 +    if (avctx->pkt_timebase.num && avctx->pkt_timebase.den)
 +        return av_rescale_q(pts_us, AV_TIME_BASE_Q, avctx->pkt_timebase);
 +    return pts_us;
-+}
-+
-+static int mediacodec_pkt_may_contain_dovi_rpu(const uint8_t *data, int size)
-+{
-+    /* Fast scan for Annex-B start code + HEVC NAL type 62 (0x00 0x00 0x01 0x7C) */
-+    for (int i = 0; i + 3 < size; i++) {
-+        if (data[i] == 0x00 && data[i + 1] == 0x00 &&
-+            data[i + 2] == 0x01 && (data[i + 3] & 0x7E) == (HEVC_NAL_UNSPEC62 << 1)) {
-+            return 1;
-+        }
-+    }
-+    return 0;
 +}
 +
 +static void mediacodec_dovi_parse_pkt(AVCodecContext *avctx,
@@ -547,7 +601,7 @@ index 83ed965..96f285e 100644
  static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  {
      MediaCodecH264DecContext *s = avctx->priv_data;
-@@ -71,6 +593,14 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+@@ -71,6 +647,14 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  
      av_packet_unref(&s->buffered_pkt);
  
@@ -562,7 +616,7 @@ index 83ed965..96f285e 100644
      return 0;
  }
  
-@@ -353,6 +883,18 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+@@ -353,6 +937,18 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
          ret = hevc_set_extradata(avctx, format);
          if (ret < 0)
              goto done;
@@ -581,7 +635,7 @@ index 83ed965..96f285e 100644
          break;
  #endif
  #if CONFIG_MPEG2_MEDIACODEC_DECODER
-@@ -504,8 +1046,13 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -504,8 +1100,13 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
  
      /* poll for new frame */
      ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, false);
@@ -596,7 +650,7 @@ index 83ed965..96f285e 100644
  
      /* feed decoder */
      while (1) {
-@@ -523,6 +1070,10 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -523,6 +1124,10 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
                  if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
                      ret == AVERROR(EAGAIN))
                      continue;
@@ -607,7 +661,7 @@ index 83ed965..96f285e 100644
                  return ret;
              }
              s->ctx->current_input_buffer = index;
-@@ -560,12 +1111,28 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -560,12 +1165,29 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
              ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
              if (ret < 0)
                  return ret;
@@ -634,11 +688,12 @@ index 83ed965..96f285e 100644
 +#if CONFIG_DOVI_RPUDEC
 +        mediacodec_dovi_parse_pkt(avctx, s, &s->buffered_pkt);
 +#endif
++        mediacodec_strip_hevc_dovi_rpu(avctx, s, &s->buffered_pkt);
 +#endif
      }
  
      return AVERROR(EAGAIN);
-@@ -577,6 +1144,11 @@ static void mediacodec_decode_flush(AVCodecContext *avctx)
+@@ -577,6 +1199,11 @@ static void mediacodec_decode_flush(AVCodecContext *avctx)
  
      av_packet_unref(&s->buffered_pkt);
  
@@ -650,12 +705,14 @@ index 83ed965..96f285e 100644
      ff_mediacodec_dec_flush(avctx, s->ctx);
  }
  
-@@ -602,6 +1174,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+@@ -602,6 +1229,10 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                     OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
      { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
              OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
 +    { "strip_t35_prefixes", "Drop HEVC ITU-T T.35 SEI messages matching '+'-separated 6-hex prefixes",
 +                            OFFSET(strip_t35_prefixes), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
++    { "strip_dovi_rpu", "Strip HEVC Dolby Vision RPU NAL (type 62) before feeding MediaCodec",
++                        OFFSET(strip_dovi_rpu), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
      { NULL }
  };
  
