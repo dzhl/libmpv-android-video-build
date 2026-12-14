@@ -1,0 +1,937 @@
+diff --git a/meson.build b/meson.build
+index fb10be5..587d987 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1231,8 +1231,10 @@ egl_android = cc.find_library('EGL', required: egl_android_opt)
+ features += {'egl-android': egl_android.found()}
+ if features['egl-android']
+     dependencies += egl_android
++    dependencies += cc.find_library('GLESv2')
+     features += {'gl': true}
+-    sources += files('video/out/opengl/context_android.c')
++    sources += files('video/out/opengl/context_android.c',
++                     'video/out/vo_gpu_legacy.c')
+ endif
+ 
+ egl_drm = get_option('egl-drm').require(
+diff --git a/video/out/vo.c b/video/out/vo.c
+index c9cde30..5df649a 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -47,6 +47,7 @@
+ #include "osdep/threads.h"
+ 
+ extern const struct vo_driver video_out_mediacodec_embed;
++extern const struct vo_driver video_out_gpu_legacy;
+ extern const struct vo_driver video_out_x11;
+ extern const struct vo_driver video_out_vdpau;
+ extern const struct vo_driver video_out_xv;
+@@ -88,6 +89,9 @@ static const struct vo_driver *const video_out_drivers[] =
+ #if HAVE_ANDROID
+     &video_out_mediacodec_embed,
+ #endif
++#if HAVE_EGL_ANDROID
++    &video_out_gpu_legacy,
++#endif
+ #if HAVE_SDL2_VIDEO
+     &video_out_sdl,
+ #endif
+diff --git a/video/out/vo_gpu_legacy.c b/video/out/vo_gpu_legacy.c
+new file mode 100644
+index 0000000..2d134e2
+--- /dev/null
++++ b/video/out/vo_gpu_legacy.c
+@@ -0,0 +1,893 @@
++/*
++ * Android Legacy GLES 2.0 Zero-Copy Video Output (vo=gpu-legacy)
++ *
++ * Uses Android SurfaceTexture (GL_TEXTURE_EXTERNAL_OES) + EGL 1.4 / GLES 2.0
++ * for zero-copy hardware decoding (hwdec=mediacodec) on older Android/Mali-450
++ * devices, with a single-pass analytic shader for SDR / HDR10 / HLG / DV Profile 5
++ * tone mapping and native mpv OSD/subtitle alpha blending.
++ */
++
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++#include <android/native_window.h>
++#include <jni.h>
++#include <math.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <libavcodec/jni.h>
++#include <libavcodec/mediacodec.h>
++#include <libavutil/hwcontext.h>
++#include <libavutil/hwcontext_mediacodec.h>
++
++#include "common/common.h"
++#include "common/msg.h"
++#include "sub/osd.h"
++#include "video/hwdec.h"
++#include "video/mp_image.h"
++#include "video/out/android_common.h"
++#include "vo.h"
++
++static const char *VERT_VIDEO_SRC =
++    "attribute vec2 aPos;\n"
++    "attribute vec2 aTex;\n"
++    "uniform mat4 uTexMatrix;\n"
++    "varying vec2 vTex;\n"
++    "void main() {\n"
++    "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
++    "    vTex = (uTexMatrix * vec4(aTex, 0.0, 1.0)).xy;\n"
++    "}\n";
++
++static const char *FRAG_VIDEO_SRC =
++    "#extension GL_OES_EGL_image_external : require\n"
++    "precision mediump float;\n"
++    "uniform samplerExternalOES uTex;\n"
++    "uniform int uColorMode;\n" /* 0=SDR, 1=PQ(HDR10/DV8), 2=HLG, 3=DV_P5(IPT-PQ) */
++    "varying vec2 vTex;\n"
++    "\n"
++    "vec3 pq_eotf(vec3 x) {\n"
++    "    vec3 p = clamp(x, 0.0, 1.0);\n"
++    "    const float m1 = 0.1593017578125;\n"
++    "    const float m2 = 78.84375;\n"
++    "    const float c1 = 0.8359375;\n"
++    "    const float c2 = 18.8515625;\n"
++    "    const float c3 = 18.6875;\n"
++    "    vec3 pm = pow(max(p, vec3(0.0)), vec3(1.0 / m2));\n"
++    "    vec3 num = max(pm - c1, vec3(0.0));\n"
++    "    vec3 den = max(c2 - c3 * pm, vec3(1e-6));\n"
++    "    return pow(num / den, vec3(1.0 / m1));\n"
++    "}\n"
++    "\n"
++    "vec3 hlg_eotf(vec3 x) {\n"
++    "    vec3 p = clamp(x, 0.0, 1.0);\n"
++    "    vec3 lo = p * p / 3.0;\n"
++    "    vec3 hi = (exp((p - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;\n"
++    "    return vec3(\n"
++    "        p.r <= 0.5 ? lo.r : hi.r,\n"
++    "        p.g <= 0.5 ? lo.g : hi.g,\n"
++    "        p.b <= 0.5 ? lo.b : hi.b\n"
++    "    );\n"
++    "}\n"
++    "\n"
++    "vec3 bt2020_to_bt709(vec3 c) {\n"
++    "    const mat3 m = mat3(\n"
++    "         1.6604910, -0.1245505, -0.0181508,\n"
++    "        -0.5876411,  1.1328999, -0.1005789,\n"
++    "        -0.0728499, -0.0083494,  1.1187297\n"
++    "    );\n"
++    "    return max(m * c, vec3(0.0));\n"
++    "}\n"
++    "\n"
++    "vec3 hable_partial(vec3 x) {\n"
++    "    return ((x * (0.15 * x + 0.05) + 0.004) /\n"
++    "            (x * (0.15 * x + 0.50) + 0.06)) - 0.02 / 0.30;\n"
++    "}\n"
++    "\n"
++    "vec3 tonemap_sdr(vec3 lin) {\n"
++    "    vec3 exposed = lin * 24.0;\n"
++    "    vec3 mapped = hable_partial(exposed) / hable_partial(vec3(11.2));\n"
++    "    return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));\n"
++    "}\n"
++    "\n"
++    "void main() {\n"
++    "    vec3 rgb = texture2D(uTex, vTex).rgb;\n"
++    "    if (uColorMode == 0) {\n"
++    "        gl_FragColor = vec4(rgb, 1.0);\n"
++    "        return;\n"
++    "    }\n"
++    "    if (uColorMode == 1) {\n"
++    "        vec3 lin = bt2020_to_bt709(pq_eotf(rgb));\n"
++    "        gl_FragColor = vec4(tonemap_sdr(lin), 1.0);\n"
++    "        return;\n"
++    "    }\n"
++    "    if (uColorMode == 2) {\n"
++    "        vec3 lin = bt2020_to_bt709(hlg_eotf(rgb)) * 0.45;\n"
++    "        gl_FragColor = vec4(tonemap_sdr(lin), 1.0);\n"
++    "        return;\n"
++    "    }\n"
++    "    // Mode 3: Dolby Vision Profile 5 (IPT-PQ) single-pass analytic approximation.\n"
++    "    // 1) Invert Android OES default BT.709 YCbCr->RGB back to normalized Y/Cb/Cr (I, Ct, Cp).\n"
++    "    float I  = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;\n"
++    "    float Ct = -0.1146 * rgb.r - 0.3854 * rgb.g + 0.5000 * rgb.b;\n"
++    "    float Cp =  0.5000 * rgb.r - 0.4542 * rgb.g - 0.0458 * rgb.b;\n"
++    "    // 2) Dolby IPT-PQ -> non-linear LMS'\n"
++    "    vec3 lms_pq = vec3(\n"
++    "        I + 0.097569 * Ct + 0.205226 * Cp,\n"
++    "        I - 0.113880 * Ct + 0.133217 * Cp,\n"
++    "        I + 0.032615 * Ct - 0.676890 * Cp\n"
++    "    );\n"
++    "    // 3) PQ EOTF -> linear LMS -> linear BT.2020 -> BT.709 -> Hable SDR\n"
++    "    vec3 lms = pq_eotf(lms_pq);\n"
++    "    const mat3 lms_to_2020 = mat3(\n"
++    "         3.43661, -0.79133, -0.02595,\n"
++    "        -2.50645,  1.98360, -0.09891,\n"
++    "         0.06985, -0.19227,  1.12486\n"
++    "    );\n"
++    "    vec3 lin2020 = max(lms_to_2020 * lms, vec3(0.0));\n"
++    "    vec3 lin709 = bt2020_to_bt709(lin2020);\n"
++    "    gl_FragColor = vec4(tonemap_sdr(lin709), 1.0);\n"
++    "}\n";
++
++static const char *VERT_OSD_SRC =
++    "attribute vec2 aPos;\n"
++    "attribute vec2 aTex;\n"
++    "varying vec2 vTex;\n"
++    "void main() {\n"
++    "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
++    "    vTex = aTex;\n"
++    "}\n";
++
++static const char *FRAG_OSD_SRC =
++    "precision mediump float;\n"
++    "uniform sampler2D uOsdTex;\n"
++    "varying vec2 vTex;\n"
++    "void main() {\n"
++    "    gl_FragColor = texture2D(uOsdTex, vTex);\n"
++    "}\n";
++
++struct priv {
++    struct mp_image *next_image;
++    struct mp_hwdec_ctx hwctx;
++
++    EGLDisplay egl_display;
++    EGLContext egl_context;
++    EGLSurface egl_surface;
++    EGLConfig egl_config;
++
++    GLuint video_prog;
++    GLint video_a_pos;
++    GLint video_a_tex;
++    GLint video_u_tex;
++    GLint video_u_mtx;
++    GLint video_u_mode;
++    GLuint oes_tex;
++
++    GLuint osd_prog;
++    GLint osd_a_pos;
++    GLint osd_a_tex;
++    GLint osd_u_tex;
++    GLuint osd_tex;
++    uint8_t *osd_buf;
++    int osd_w;
++    int osd_h;
++    int last_osd_change_id;
++    bool osd_has_content;
++
++    JavaVM *jvm;
++    jobject surface_texture;
++    jobject surface;
++    jfloatArray j_mtx;
++    jmethodID mid_update_tex_image;
++    jmethodID mid_get_transform_matrix;
++    jmethodID mid_st_release;
++    jmethodID mid_surface_release;
++
++    int surf_w;
++    int surf_h;
++    int vid_w;
++    int vid_h;
++    int par_w;
++    int par_h;
++    int color_mode;
++    bool has_video_frame;
++};
++
++static JNIEnv *attach_jni(JavaVM *jvm, bool *attached)
++{
++    *attached = false;
++    if (!jvm)
++        return NULL;
++    JNIEnv *env = NULL;
++    jint r = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
++    if (r == JNI_OK)
++        return env;
++    if (r == JNI_EDETACHED) {
++        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) == JNI_OK) {
++            *attached = true;
++            return env;
++        }
++    }
++    return NULL;
++}
++
++static void detach_jni(JavaVM *jvm, bool attached)
++{
++    if (attached && jvm)
++        (*jvm)->DetachCurrentThread(jvm);
++}
++
++static GLuint compile_shader(struct vo *vo, GLenum type, const char *src)
++{
++    GLuint sh = glCreateShader(type);
++    if (!sh)
++        return 0;
++    glShaderSource(sh, 1, &src, NULL);
++    glCompileShader(sh);
++    GLint ok = 0;
++    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
++    if (!ok) {
++        char log[512] = {0};
++        glGetShaderInfoLog(sh, sizeof(log) - 1, NULL, log);
++        MP_ERR(vo, "gpu-legacy shader compile failed: %s\n", log);
++        glDeleteShader(sh);
++        return 0;
++    }
++    return sh;
++}
++
++static GLuint link_program(struct vo *vo, const char *vsrc, const char *fsrc)
++{
++    GLuint vs = compile_shader(vo, GL_VERTEX_SHADER, vsrc);
++    if (!vs)
++        return 0;
++    GLuint fs = compile_shader(vo, GL_FRAGMENT_SHADER, fsrc);
++    if (!fs) {
++        glDeleteShader(vs);
++        return 0;
++    }
++    GLuint prog = glCreateProgram();
++    glAttachShader(prog, vs);
++    glAttachShader(prog, fs);
++    glLinkProgram(prog);
++    glDeleteShader(vs);
++    glDeleteShader(fs);
++    GLint ok = 0;
++    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
++    if (!ok) {
++        char log[512] = {0};
++        glGetProgramInfoLog(prog, sizeof(log) - 1, NULL, log);
++        MP_ERR(vo, "gpu-legacy program link failed: %s\n", log);
++        glDeleteProgram(prog);
++        return 0;
++    }
++    return prog;
++}
++
++static bool init_egl_gles2(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    p->egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    if (p->egl_display == EGL_NO_DISPLAY)
++        return false;
++    if (!eglInitialize(p->egl_display, NULL, NULL))
++        return false;
++
++    const EGLint cfg_attribs[] = {
++        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
++        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
++        EGL_RED_SIZE, 8,
++        EGL_GREEN_SIZE, 8,
++        EGL_BLUE_SIZE, 8,
++        EGL_ALPHA_SIZE, 0,
++        EGL_NONE,
++    };
++    EGLint num_cfg = 0;
++    if (!eglChooseConfig(p->egl_display, cfg_attribs, &p->egl_config, 1, &num_cfg) ||
++        num_cfg <= 0) {
++        MP_ERR(vo, "gpu-legacy eglChooseConfig failed\n");
++        return false;
++    }
++
++    const EGLint ctx_attribs[] = {
++        EGL_CONTEXT_CLIENT_VERSION, 2,
++        EGL_NONE,
++    };
++    p->egl_context = eglCreateContext(p->egl_display, p->egl_config,
++                                      EGL_NO_CONTEXT, ctx_attribs);
++    if (p->egl_context == EGL_NO_CONTEXT) {
++        MP_ERR(vo, "gpu-legacy eglCreateContext(GLES2) failed\n");
++        return false;
++    }
++
++    ANativeWindow *win = vo_android_native_window(vo);
++    if (!win) {
++        MP_ERR(vo, "gpu-legacy missing ANativeWindow\n");
++        return false;
++    }
++
++    EGLint fmt = 0;
++    eglGetConfigAttrib(p->egl_display, p->egl_config, EGL_NATIVE_VISUAL_ID, &fmt);
++    ANativeWindow_setBuffersGeometry(win, 0, 0, fmt);
++
++    p->egl_surface = eglCreateWindowSurface(p->egl_display, p->egl_config,
++                                            (EGLNativeWindowType)win, NULL);
++    if (p->egl_surface == EGL_NO_SURFACE) {
++        MP_ERR(vo, "gpu-legacy eglCreateWindowSurface failed\n");
++        return false;
++    }
++
++    if (!eglMakeCurrent(p->egl_display, p->egl_surface, p->egl_surface,
++                        p->egl_context)) {
++        MP_ERR(vo, "gpu-legacy eglMakeCurrent failed\n");
++        return false;
++    }
++
++    eglSwapInterval(p->egl_display, 1);
++
++    p->video_prog = link_program(vo, VERT_VIDEO_SRC, FRAG_VIDEO_SRC);
++    p->osd_prog = link_program(vo, VERT_OSD_SRC, FRAG_OSD_SRC);
++    if (!p->video_prog || !p->osd_prog)
++        return false;
++
++    p->video_a_pos = glGetAttribLocation(p->video_prog, "aPos");
++    p->video_a_tex = glGetAttribLocation(p->video_prog, "aTex");
++    p->video_u_tex = glGetUniformLocation(p->video_prog, "uTex");
++    p->video_u_mtx = glGetUniformLocation(p->video_prog, "uTexMatrix");
++    p->video_u_mode = glGetUniformLocation(p->video_prog, "uColorMode");
++
++    p->osd_a_pos = glGetAttribLocation(p->osd_prog, "aPos");
++    p->osd_a_tex = glGetAttribLocation(p->osd_prog, "aTex");
++    p->osd_u_tex = glGetUniformLocation(p->osd_prog, "uOsdTex");
++
++    glGenTextures(1, &p->oes_tex);
++    glBindTexture(GL_TEXTURE_EXTERNAL_OES, p->oes_tex);
++    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
++
++    glGenTextures(1, &p->osd_tex);
++    glBindTexture(GL_TEXTURE_2D, p->osd_tex);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glBindTexture(GL_TEXTURE_2D, 0);
++
++    MP_INFO(vo, "gpu-legacy initialized EGL1.4/GLES2.0 (renderer=%s)\n",
++            (const char *)glGetString(GL_RENDERER));
++    return true;
++}
++
++static bool init_surface_texture_jni(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    p->jvm = (JavaVM *)av_jni_get_java_vm(NULL);
++    if (!p->jvm) {
++        MP_ERR(vo, "gpu-legacy av_jni_get_java_vm returned NULL\n");
++        return false;
++    }
++
++    bool attached = false;
++    JNIEnv *env = attach_jni(p->jvm, &attached);
++    if (!env)
++        return false;
++
++    bool ok = false;
++    jclass cls_st = (*env)->FindClass(env, "android/graphics/SurfaceTexture");
++    jclass cls_surf = (*env)->FindClass(env, "android/view/Surface");
++    if (!cls_st || !cls_surf)
++        goto out;
++
++    jmethodID mid_st_ctor = (*env)->GetMethodID(env, cls_st, "<init>", "(I)V");
++    p->mid_update_tex_image = (*env)->GetMethodID(env, cls_st, "updateTexImage", "()V");
++    p->mid_get_transform_matrix = (*env)->GetMethodID(env, cls_st, "getTransformMatrix", "([F)V");
++    p->mid_st_release = (*env)->GetMethodID(env, cls_st, "release", "()V");
++
++    jmethodID mid_surf_ctor = (*env)->GetMethodID(
++        env, cls_surf, "<init>", "(Landroid/graphics/SurfaceTexture;)V");
++    p->mid_surface_release = (*env)->GetMethodID(env, cls_surf, "release", "()V");
++
++    if (!mid_st_ctor || !p->mid_update_tex_image || !p->mid_get_transform_matrix ||
++        !p->mid_st_release || !mid_surf_ctor || !p->mid_surface_release)
++        goto out;
++
++    jobject st_local = (*env)->NewObject(env, cls_st, mid_st_ctor, (jint)p->oes_tex);
++    if (!st_local || (*env)->ExceptionCheck(env))
++        goto out;
++
++    jobject surf_local = (*env)->NewObject(env, cls_surf, mid_surf_ctor, st_local);
++    if (!surf_local || (*env)->ExceptionCheck(env)) {
++        (*env)->DeleteLocalRef(env, st_local);
++        goto out;
++    }
++
++    jfloatArray mtx_local = (*env)->NewFloatArray(env, 16);
++    if (!mtx_local || (*env)->ExceptionCheck(env)) {
++        (*env)->DeleteLocalRef(env, surf_local);
++        (*env)->DeleteLocalRef(env, st_local);
++        goto out;
++    }
++
++    p->surface_texture = (*env)->NewGlobalRef(env, st_local);
++    p->surface = (*env)->NewGlobalRef(env, surf_local);
++    p->j_mtx = (jfloatArray)(*env)->NewGlobalRef(env, mtx_local);
++
++    (*env)->DeleteLocalRef(env, mtx_local);
++    (*env)->DeleteLocalRef(env, surf_local);
++    (*env)->DeleteLocalRef(env, st_local);
++
++    ok = (p->surface_texture && p->surface && p->j_mtx);
++
++out:
++    if ((*env)->ExceptionCheck(env))
++        (*env)->ExceptionClear(env);
++    if (cls_st)
++        (*env)->DeleteLocalRef(env, cls_st);
++    if (cls_surf)
++        (*env)->DeleteLocalRef(env, cls_surf);
++    detach_jni(p->jvm, attached);
++    return ok;
++}
++
++static AVBufferRef *create_mediacodec_device_ref(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    AVBufferRef *device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_MEDIACODEC);
++    if (!device_ref)
++        return NULL;
++
++    AVHWDeviceContext *ctx = (void *)device_ref->data;
++    AVMediaCodecDeviceContext *hwctx = ctx->hwctx;
++    hwctx->surface = (void *)p->surface;
++
++    if (av_hwdevice_ctx_init(device_ref) < 0)
++        av_buffer_unref(&device_ref);
++
++    return device_ref;
++}
++
++static int detect_color_mode(const struct mp_image_params *par)
++{
++    if (!par)
++        return 0;
++    if (par->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) {
++        // DV Profile 8/7 carry HDR10 PQ base layer (primaries_orig BT.2020 + transfer_orig PQ)
++        if (par->transfer_orig == PL_COLOR_TRC_PQ &&
++            par->sys_orig != PL_COLOR_SYSTEM_DOLBYVISION) {
++            return 1;
++        }
++        return 3; // DV Profile 5 IPT-PQ
++    }
++    if (par->color.transfer == PL_COLOR_TRC_PQ)
++        return 1;
++    if (par->color.transfer == PL_COLOR_TRC_HLG)
++        return 2;
++    return 0;
++}
++
++static void update_osd_texture(struct vo *vo, struct mp_image *mpi)
++{
++    struct priv *p = vo->priv;
++    if (!vo->osd)
++        return;
++
++    int cw = p->surf_w > 0 ? p->surf_w : 1280;
++    int ch = p->surf_h > 0 ? p->surf_h : 720;
++    if (cw > 1280 || ch > 720) {
++        double sx = 1280.0 / cw;
++        double sy = 720.0 / ch;
++        double s = sx < sy ? sx : sy;
++        cw = (int)(cw * s);
++        ch = (int)(ch * s);
++    }
++    if (cw < 2) cw = 2;
++    if (ch < 2) ch = 2;
++    cw &= ~1;
++    ch &= ~1;
++
++    struct mp_osd_res res = {
++        .w = cw,
++        .h = ch,
++        .display_par = 1.0,
++    };
++    bool formats[SUBBITMAP_COUNT] = {0};
++    formats[SUBBITMAP_BGRA] = true;
++    double pts = mpi ? mpi->pts : 0.0;
++
++    struct sub_bitmap_list *list =
++        osd_render(vo->osd, res, pts, OSD_DRAW_SUB_ONLY, formats);
++    if (!list)
++        return;
++
++    bool has_content = list->num_items > 0;
++    if (list->change_id == p->last_osd_change_id &&
++        cw == p->osd_w && ch == p->osd_h &&
++        has_content == p->osd_has_content) {
++        talloc_free(list);
++        return;
++    }
++
++    p->last_osd_change_id = list->change_id;
++    p->osd_has_content = has_content;
++
++    if (!has_content) {
++        talloc_free(list);
++        return;
++    }
++
++    size_t stride = (size_t)cw * 4;
++    size_t need = stride * (size_t)ch;
++    if (!p->osd_buf || p->osd_w != cw || p->osd_h != ch) {
++        talloc_free(p->osd_buf);
++        p->osd_buf = talloc_size(p, need);
++        p->osd_w = cw;
++        p->osd_h = ch;
++    }
++    if (!p->osd_buf) {
++        talloc_free(list);
++        return;
++    }
++    memset(p->osd_buf, 0, need);
++
++    for (int i = 0; i < list->num_items; i++) {
++        struct sub_bitmaps *sb = list->items[i];
++        if (!sb || sb->format != SUBBITMAP_BGRA)
++            continue;
++        for (int j = 0; j < sb->num_parts; j++) {
++            const struct sub_bitmap *part = &sb->parts[j];
++            if (!part->bitmap || part->w <= 0 || part->h <= 0)
++                continue;
++            int dx0 = part->x;
++            int dy0 = part->y;
++            int dw = part->dw > 0 ? part->dw : part->w;
++            int dh = part->dh > 0 ? part->dh : part->h;
++            for (int y = 0; y < dh; y++) {
++                int dy = dy0 + y;
++                if (dy < 0 || dy >= ch)
++                    continue;
++                int sy = (dh == part->h) ? y : (y * part->h) / dh;
++                const uint8_t *src_row =
++                    (const uint8_t *)part->bitmap + (size_t)sy * part->stride;
++                uint8_t *dst_row = p->osd_buf + (size_t)dy * stride;
++                for (int x = 0; x < dw; x++) {
++                    int dx = dx0 + x;
++                    if (dx < 0 || dx >= cw)
++                        continue;
++                    int sx = (dw == part->w) ? x : (x * part->w) / dw;
++                    const uint8_t *sp = src_row + sx * 4;
++                    uint8_t *dp = dst_row + dx * 4;
++                    uint8_t sb_b = sp[0], sb_g = sp[1], sb_r = sp[2], sb_a = sp[3];
++                    if (sb_a == 0)
++                        continue;
++                    if (sb_a == 255 || dp[3] == 0) {
++                        dp[0] = sb_r;
++                        dp[1] = sb_g;
++                        dp[2] = sb_b;
++                        dp[3] = sb_a;
++                    } else {
++                        unsigned inv = 255 - sb_a;
++                        dp[0] = (uint8_t)((sb_r * sb_a + dp[0] * inv + 127) / 255);
++                        dp[1] = (uint8_t)((sb_g * sb_a + dp[1] * inv + 127) / 255);
++                        dp[2] = (uint8_t)((sb_b * sb_a + dp[2] * inv + 127) / 255);
++                        dp[3] = (uint8_t)(sb_a + (dp[3] * inv + 127) / 255);
++                    }
++                }
++            }
++        }
++    }
++
++    glBindTexture(GL_TEXTURE_2D, p->osd_tex);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, cw, ch, 0, GL_RGBA,
++                 GL_UNSIGNED_BYTE, p->osd_buf);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    talloc_free(list);
++}
++
++static void refresh_surface_size(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    int w = 0, h = 0;
++    if (vo_android_surface_size(vo, &w, &h) && w > 0 && h > 0) {
++        p->surf_w = w;
++        p->surf_h = h;
++    } else if (p->egl_display && p->egl_surface) {
++        EGLint ew = 0, eh = 0;
++        eglQuerySurface(p->egl_display, p->egl_surface, EGL_WIDTH, &ew);
++        eglQuerySurface(p->egl_display, p->egl_surface, EGL_HEIGHT, &eh);
++        if (ew > 0 && eh > 0) {
++            p->surf_w = ew;
++            p->surf_h = eh;
++        }
++    }
++}
++
++static void render_scene(struct vo *vo, const float tex_mtx[16])
++{
++    struct priv *p = vo->priv;
++    refresh_surface_size(vo);
++    if (p->surf_w <= 0 || p->surf_h <= 0)
++        return;
++
++    glViewport(0, 0, p->surf_w, p->surf_h);
++    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++
++    if (p->has_video_frame) {
++        float sx = 1.0f, sy = 1.0f;
++        if (p->vid_w > 0 && p->vid_h > 0) {
++            double par = (p->par_w > 0 && p->par_h > 0)
++                             ? ((double)p->par_w / (double)p->par_h)
++                             : 1.0;
++            double vid_ar = ((double)p->vid_w * par) / (double)p->vid_h;
++            double surf_ar = (double)p->surf_w / (double)p->surf_h;
++            if (vid_ar > surf_ar) {
++                sy = (float)(surf_ar / vid_ar);
++            } else if (vid_ar > 0.0) {
++                sx = (float)(vid_ar / surf_ar);
++            }
++        }
++
++        const GLfloat verts[8] = {
++            -sx, -sy,
++             sx, -sy,
++            -sx,  sy,
++             sx,  sy,
++        };
++        const GLfloat texs[8] = {
++            0.0f, 0.0f,
++            1.0f, 0.0f,
++            0.0f, 1.0f,
++            1.0f, 1.0f,
++        };
++
++        glDisable(GL_BLEND);
++        glUseProgram(p->video_prog);
++        glActiveTexture(GL_TEXTURE0);
++        glBindTexture(GL_TEXTURE_EXTERNAL_OES, p->oes_tex);
++        glUniform1i(p->video_u_tex, 0);
++        glUniformMatrix4fv(p->video_u_mtx, 1, GL_FALSE, tex_mtx);
++        glUniform1i(p->video_u_mode, p->color_mode);
++
++        glEnableVertexAttribArray(p->video_a_pos);
++        glEnableVertexAttribArray(p->video_a_tex);
++        glVertexAttribPointer(p->video_a_pos, 2, GL_FLOAT, GL_FALSE, 0, verts);
++        glVertexAttribPointer(p->video_a_tex, 2, GL_FLOAT, GL_FALSE, 0, texs);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        glDisableVertexAttribArray(p->video_a_pos);
++        glDisableVertexAttribArray(p->video_a_tex);
++        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
++    }
++
++    if (p->osd_has_content && p->osd_tex) {
++        const GLfloat osd_verts[8] = {
++            -1.0f, -1.0f,
++             1.0f, -1.0f,
++            -1.0f,  1.0f,
++             1.0f,  1.0f,
++        };
++        const GLfloat osd_texs[8] = {
++            0.0f, 1.0f,
++            1.0f, 1.0f,
++            0.0f, 0.0f,
++            1.0f, 0.0f,
++        };
++
++        glEnable(GL_BLEND);
++        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++        glUseProgram(p->osd_prog);
++        glActiveTexture(GL_TEXTURE0);
++        glBindTexture(GL_TEXTURE_2D, p->osd_tex);
++        glUniform1i(p->osd_u_tex, 0);
++
++        glEnableVertexAttribArray(p->osd_a_pos);
++        glEnableVertexAttribArray(p->osd_a_tex);
++        glVertexAttribPointer(p->osd_a_pos, 2, GL_FLOAT, GL_FALSE, 0, osd_verts);
++        glVertexAttribPointer(p->osd_a_tex, 2, GL_FLOAT, GL_FALSE, 0, osd_texs);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++        glDisableVertexAttribArray(p->osd_a_pos);
++        glDisableVertexAttribArray(p->osd_a_tex);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        glDisable(GL_BLEND);
++    }
++
++    eglSwapBuffers(p->egl_display, p->egl_surface);
++}
++
++static void uninit(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    mp_image_unrefp(&p->next_image);
++
++    if (vo->hwdec_devs) {
++        hwdec_devices_remove(vo->hwdec_devs, &p->hwctx);
++    }
++    av_buffer_unref(&p->hwctx.av_device_ref);
++
++    if (p->jvm) {
++        bool attached = false;
++        JNIEnv *env = attach_jni(p->jvm, &attached);
++        if (env) {
++            if (p->surface) {
++                (*env)->CallVoidMethod(env, p->surface, p->mid_surface_release);
++                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++                (*env)->DeleteGlobalRef(env, p->surface);
++                p->surface = NULL;
++            }
++            if (p->surface_texture) {
++                (*env)->CallVoidMethod(env, p->surface_texture, p->mid_st_release);
++                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++                (*env)->DeleteGlobalRef(env, p->surface_texture);
++                p->surface_texture = NULL;
++            }
++            if (p->j_mtx) {
++                (*env)->DeleteGlobalRef(env, p->j_mtx);
++                p->j_mtx = NULL;
++            }
++            detach_jni(p->jvm, attached);
++        }
++    }
++
++    if (p->egl_display != EGL_NO_DISPLAY) {
++        if (p->egl_context != EGL_NO_CONTEXT && p->egl_surface != EGL_NO_SURFACE) {
++            eglMakeCurrent(p->egl_display, p->egl_surface, p->egl_surface, p->egl_context);
++            if (p->video_prog) glDeleteProgram(p->video_prog);
++            if (p->osd_prog) glDeleteProgram(p->osd_prog);
++            if (p->oes_tex) glDeleteTextures(1, &p->oes_tex);
++            if (p->osd_tex) glDeleteTextures(1, &p->osd_tex);
++        }
++        eglMakeCurrent(p->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++        if (p->egl_surface != EGL_NO_SURFACE)
++            eglDestroySurface(p->egl_display, p->egl_surface);
++        if (p->egl_context != EGL_NO_CONTEXT)
++            eglDestroyContext(p->egl_display, p->egl_context);
++    }
++
++    vo_android_uninit(vo);
++}
++
++static int preinit(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    p->egl_display = EGL_NO_DISPLAY;
++    p->egl_context = EGL_NO_CONTEXT;
++    p->egl_surface = EGL_NO_SURFACE;
++
++    if (!vo_android_init(vo))
++        goto fail;
++
++    if (!init_egl_gles2(vo))
++        goto fail;
++
++    if (!init_surface_texture_jni(vo))
++        goto fail;
++
++    vo->hwdec_devs = hwdec_devices_create();
++    p->hwctx = (struct mp_hwdec_ctx){
++        .driver_name = "gpu_legacy",
++        .av_device_ref = create_mediacodec_device_ref(vo),
++        .hw_imgfmt = IMGFMT_MEDIACODEC,
++    };
++    if (!p->hwctx.av_device_ref) {
++        MP_ERR(vo, "gpu-legacy failed to create mediacodec hwdevice_ctx\n");
++        goto fail;
++    }
++
++    hwdec_devices_add(vo->hwdec_devs, &p->hwctx);
++    refresh_surface_size(vo);
++    return 0;
++
++fail:
++    uninit(vo);
++    return -1;
++}
++
++static bool draw_frame(struct vo *vo, struct vo_frame *frame)
++{
++    struct priv *p = vo->priv;
++    mp_image_t *mpi = NULL;
++    if (frame->current) {
++        p->vid_w = frame->current->w;
++        p->vid_h = frame->current->h;
++        p->par_w = frame->current->params.p_w;
++        p->par_h = frame->current->params.p_h;
++        p->color_mode = detect_color_mode(&frame->current->params);
++        if (!frame->redraw && !frame->repeat)
++            mpi = mp_image_new_ref(frame->current);
++    }
++    talloc_free(p->next_image);
++    p->next_image = mpi;
++    update_osd_texture(vo, frame->current);
++    return VO_TRUE;
++}
++
++static void flip_page(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    float mtx[16] = {
++        1, 0, 0, 0,
++        0, 1, 0, 0,
++        0, 0, 1, 0,
++        0, 0, 0, 1,
++    };
++
++    if (p->next_image) {
++        AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)p->next_image->planes[3];
++        if (buffer) {
++            av_mediacodec_release_buffer(buffer, 1);
++            p->has_video_frame = true;
++        }
++        mp_image_unrefp(&p->next_image);
++    }
++
++    if (p->has_video_frame && p->jvm && p->surface_texture) {
++        bool attached = false;
++        JNIEnv *env = attach_jni(p->jvm, &attached);
++        if (env) {
++            (*env)->CallVoidMethod(env, p->surface_texture, p->mid_update_tex_image);
++            if (!(*env)->ExceptionCheck(env)) {
++                (*env)->CallVoidMethod(env, p->surface_texture,
++                                       p->mid_get_transform_matrix, p->j_mtx);
++                if (!(*env)->ExceptionCheck(env)) {
++                    (*env)->GetFloatArrayRegion(env, p->j_mtx, 0, 16, mtx);
++                }
++            }
++            if ((*env)->ExceptionCheck(env))
++                (*env)->ExceptionClear(env);
++            detach_jni(p->jvm, attached);
++        }
++    }
++
++    render_scene(vo, mtx);
++}
++
++static int query_format(struct vo *vo, int format)
++{
++    return format == IMGFMT_MEDIACODEC;
++}
++
++static int reconfig(struct vo *vo, struct mp_image_params *params)
++{
++    struct priv *p = vo->priv;
++    if (params) {
++        p->vid_w = params->w;
++        p->vid_h = params->h;
++        p->par_w = params->p_w;
++        p->par_h = params->p_h;
++        p->color_mode = detect_color_mode(params);
++        MP_INFO(vo, "gpu-legacy reconfig %dx%d color_mode=%d (sys=%d trc=%d)\n",
++                params->w, params->h, p->color_mode,
++                params->repr.sys, params->color.transfer);
++    }
++    refresh_surface_size(vo);
++    return 0;
++}
++
++static int control(struct vo *vo, uint32_t request, void *data)
++{
++    switch (request) {
++    case VOCTRL_CHECK_EVENTS:
++        refresh_surface_size(vo);
++        return VO_TRUE;
++    default:
++        return VO_NOTIMPL;
++    }
++}
++
++const struct vo_driver video_out_gpu_legacy = {
++    .description = "Android Legacy GLES 2.0 SurfaceTexture Zero-Copy (with DV/HDR tone mapping)",
++    .name = "gpu-legacy",
++    .caps = VO_CAP_NORETAIN,
++    .preinit = preinit,
++    .query_format = query_format,
++    .control = control,
++    .draw_frame = draw_frame,
++    .flip_page = flip_page,
++    .reconfig = reconfig,
++    .uninit = uninit,
++    .priv_size = sizeof(struct priv),
++};
