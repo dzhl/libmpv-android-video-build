@@ -1,0 +1,214 @@
+diff --git a/video/filter/vf_gpu_vulkan.c b/video/filter/vf_gpu_vulkan.c
+index 103c416..e7bb27a 100644
+--- a/video/filter/vf_gpu_vulkan.c
++++ b/video/filter/vf_gpu_vulkan.c
+@@ -69,6 +69,11 @@ static struct offscreen_ctx *vk_offscreen_ctx_create(struct mpv_global *global,
+         goto error;
+ 
+     struct pl_vk_inst_params pl_vk_params = {0};
++#ifdef __ANDROID__
++    pl_vk_params.get_proc_addr = mpvk_android_get_proc_addr();
++    if (!pl_vk_params.get_proc_addr)
++        goto error;
++#endif
+     struct ra_ctx_opts *ctx_opts = mp_get_config_group(NULL, global, &ra_ctx_conf);
+     pl_vk_params.debug = ctx_opts->debug;
+     talloc_free(ctx_opts);
+diff --git a/video/out/hwdec/hwdec_vulkan.c b/video/out/hwdec/hwdec_vulkan.c
+index c03d39f..be6d69c 100644
+--- a/video/out/hwdec/hwdec_vulkan.c
++++ b/video/out/hwdec/hwdec_vulkan.c
+@@ -76,7 +76,16 @@ static int vulkan_init(struct ra_hwdec *hw)
+     uint32_t num_qf = 0;
+     VkQueueFamilyProperties2 *qf = NULL;
+     VkQueueFamilyVideoPropertiesKHR *qf_vid = NULL;
++#ifdef __ANDROID__
++    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 get_qf_props2 =
++        (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)vk->vkinst->get_proc_addr(
++            vk->vkinst->instance, "vkGetPhysicalDeviceQueueFamilyProperties2");
++    if (!get_qf_props2)
++        goto error;
++    get_qf_props2(vk->vulkan->phys_device, &num_qf, NULL);
++#else
+     vkGetPhysicalDeviceQueueFamilyProperties2(vk->vulkan->phys_device, &num_qf, NULL);
++#endif
+     if (!num_qf)
+         goto error;
+ 
+@@ -92,7 +101,11 @@ static int vulkan_init(struct ra_hwdec *hw)
+         };
+     }
+ 
++#ifdef __ANDROID__
++    get_qf_props2(vk->vulkan->phys_device, &num_qf, qf);
++#else
+     vkGetPhysicalDeviceQueueFamilyProperties2(vk->vulkan->phys_device, &num_qf, qf);
++#endif
+ 
+     hw_device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+     if (!hw_device_ctx)
+diff --git a/video/out/vulkan/context.c b/video/out/vulkan/context.c
+index 7c196eb..54904a0 100644
+--- a/video/out/vulkan/context.c
++++ b/video/out/vulkan/context.c
+@@ -24,6 +24,7 @@
+ #include "video/out/placebo/utils.h"
+ 
+ #include "context.h"
++#include "utils.h"
+ 
+ struct vulkan_opts {
+     char *device; // force a specific GPU
+@@ -43,18 +44,41 @@ static inline OPT_STRING_VALIDATE_FUNC(vk_validate_dev)
+ 
+     // Create a dummy instance to validate/list the devices
+     mppl_log_set_probing(pllog, true);
++#ifdef __ANDROID__
++    PFN_vkGetInstanceProcAddr get_proc_addr = mpvk_android_get_proc_addr();
++    pl_vk_inst inst = get_proc_addr
++        ? pl_vk_inst_create(pllog, &(struct pl_vk_inst_params) {
++              .get_proc_addr = get_proc_addr,
++          })
++        : NULL;
++#else
+     pl_vk_inst inst = pl_vk_inst_create(pllog, pl_vk_inst_params());
++#endif
+     mppl_log_set_probing(pllog, false);
+     if (!inst)
+         goto done;
+ 
+     uint32_t num = 0;
++#ifdef __ANDROID__
++    PFN_vkEnumeratePhysicalDevices enum_phys_devices =
++        (PFN_vkEnumeratePhysicalDevices)inst->get_proc_addr(inst->instance, "vkEnumeratePhysicalDevices");
++    PFN_vkGetPhysicalDeviceProperties2 get_phys_props2 =
++        (PFN_vkGetPhysicalDeviceProperties2)inst->get_proc_addr(inst->instance, "vkGetPhysicalDeviceProperties2");
++    if (!enum_phys_devices || !get_phys_props2)
++        goto done;
++    VkResult res = enum_phys_devices(inst->instance, &num, NULL);
++#else
+     VkResult res = vkEnumeratePhysicalDevices(inst->instance, &num, NULL);
++#endif
+     if (res != VK_SUCCESS)
+         goto done;
+ 
+     VkPhysicalDevice *devices = talloc_array(ta_ctx, VkPhysicalDevice, num);
++#ifdef __ANDROID__
++    res = enum_phys_devices(inst->instance, &num, devices);
++#else
+     res = vkEnumeratePhysicalDevices(inst->instance, &num, devices);
++#endif
+     if (res != VK_SUCCESS)
+         goto done;
+ 
+@@ -76,7 +100,11 @@ static inline OPT_STRING_VALIDATE_FUNC(vk_validate_dev)
+         prop2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
+         prop2.pNext = &id_prop;
+ 
++#ifdef __ANDROID__
++        get_phys_props2(devices[i], &prop2);
++#else
+         vkGetPhysicalDeviceProperties2(devices[i], &prop2);
++#endif
+ 
+         const VkPhysicalDeviceProperties *prop = &prop2.properties;
+ 
+diff --git a/video/out/vulkan/context_android.c b/video/out/vulkan/context_android.c
+index 512830d..27de565 100644
+--- a/video/out/vulkan/context_android.c
++++ b/video/out/vulkan/context_android.c
+@@ -56,7 +56,13 @@ static bool android_init(struct ra_ctx *ctx)
+     struct ra_ctx_params params = {0};
+ 
+     VkInstance inst = vk->vkinst->instance;
+-    VkResult res = vkCreateAndroidSurfaceKHR(inst, &info, NULL, &vk->surface);
++    PFN_vkCreateAndroidSurfaceKHR create_android_surface =
++        (PFN_vkCreateAndroidSurfaceKHR)vk->vkinst->get_proc_addr(inst, "vkCreateAndroidSurfaceKHR");
++    if (!create_android_surface) {
++        MP_MSG(ctx, msgl, "Failed resolving vkCreateAndroidSurfaceKHR\n");
++        goto fail;
++    }
++    VkResult res = create_android_surface(inst, &info, NULL, &vk->surface);
+     if (res != VK_SUCCESS) {
+         MP_MSG(ctx, msgl, "Failed creating Android surface\n");
+         goto fail;
+diff --git a/video/out/vulkan/utils.c b/video/out/vulkan/utils.c
+index d01fc3b..3f0e4cf 100644
+--- a/video/out/vulkan/utils.c
++++ b/video/out/vulkan/utils.c
+@@ -1,12 +1,39 @@
+ #include "video/out/placebo/utils.h"
+ #include "utils.h"
+ 
++#ifdef __ANDROID__
++#include <dlfcn.h>
++#include <pthread.h>
++
++static PFN_vkGetInstanceProcAddr android_vk_get_proc_addr = NULL;
++static pthread_once_t android_vk_once = PTHREAD_ONCE_INIT;
++
++static void android_vk_load_once(void)
++{
++    void *libvk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++    if (libvk)
++        android_vk_get_proc_addr = (PFN_vkGetInstanceProcAddr)dlsym(libvk, "vkGetInstanceProcAddr");
++}
++
++PFN_vkGetInstanceProcAddr mpvk_android_get_proc_addr(void)
++{
++    pthread_once(&android_vk_once, android_vk_load_once);
++    return android_vk_get_proc_addr;
++}
++#endif
++
+ bool mpvk_init(struct mpvk_ctx *vk, struct ra_ctx *ctx, const char *surface_ext)
+ {
+     vk->pllog = mppl_log_create(ctx, ctx->vo->log);
+     if (!vk->pllog)
+         goto error;
+ 
++#ifdef __ANDROID__
++    PFN_vkGetInstanceProcAddr get_proc_addr = mpvk_android_get_proc_addr();
++    if (!get_proc_addr)
++        goto error;
++#endif
++
+     const char *exts[] = {
+         VK_KHR_SURFACE_EXTENSION_NAME,
+         surface_ext,
+@@ -16,6 +43,9 @@ bool mpvk_init(struct mpvk_ctx *vk, struct ra_ctx *ctx, const char *surface_ext)
+     vk->vkinst = pl_vk_inst_create(vk->pllog, &(struct pl_vk_inst_params) {
+         .debug = ctx->opts.debug,
+         .debug_extra = ctx->opts.debug,
++#ifdef __ANDROID__
++        .get_proc_addr = get_proc_addr,
++#endif
+         .extensions = exts,
+         .num_extensions = MP_ARRAY_SIZE(exts),
+     });
+@@ -34,7 +64,14 @@ void mpvk_uninit(struct mpvk_ctx *vk)
+ {
+     if (vk->surface) {
+         mp_assert(vk->vkinst);
++#ifdef __ANDROID__
++        PFN_vkDestroySurfaceKHR destroy_surface =
++            (PFN_vkDestroySurfaceKHR)vk->vkinst->get_proc_addr(vk->vkinst->instance, "vkDestroySurfaceKHR");
++        if (destroy_surface)
++            destroy_surface(vk->vkinst->instance, vk->surface, NULL);
++#else
+         vkDestroySurfaceKHR(vk->vkinst->instance, vk->surface, NULL);
++#endif
+         vk->surface = VK_NULL_HANDLE;
+     }
+ 
+diff --git a/video/out/vulkan/utils.h b/video/out/vulkan/utils.h
+index a98e147..d932551 100644
+--- a/video/out/vulkan/utils.h
++++ b/video/out/vulkan/utils.h
+@@ -4,3 +4,6 @@
+ 
+ bool mpvk_init(struct mpvk_ctx *vk, struct ra_ctx *ctx, const char *surface_ext);
+ void mpvk_uninit(struct mpvk_ctx *vk);
++#ifdef __ANDROID__
++PFN_vkGetInstanceProcAddr mpvk_android_get_proc_addr(void);
++#endif

@@ -23,7 +23,7 @@ abi=armeabi-v7a
 cd "$(dirname "$(which ndk-build)")/sources/third_party/shaderc"
 ndk-build -j$cores \
 	NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk \
-	APP_PLATFORM=android-26 APP_STL=c++_shared APP_ABI=$abi \
+	APP_PLATFORM=android-21 APP_STL=c++_static APP_ABI=$abi \
 	NDK_APP_OUT="$builddir" NDK_APP_LIBS_OUT="$builddir/libs" \
 	libshaderc_combined
 
@@ -42,6 +42,6 @@ includedir=${prefix}/include
 Name: shaderc_combined
 Description:
 Version: 2022.1-unknown
-Libs: -L${libdir} -lshaderc_combined -llibc++
+Libs: -L${libdir} -lshaderc_combined -lc++_static -lc++abi
 Cflags: -I${includedir}
 END

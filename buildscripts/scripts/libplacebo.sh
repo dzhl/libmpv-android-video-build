@@ -16,17 +16,27 @@ fi
 
 unset CC CXX
 
-# 禁用 Vulkan（规避 Android 7.x 缺 vkGetPhysicalDeviceProperties2 与未链接 libvulkan.so 导致 dlopen 失败），
-# 专注启用 OpenGL ES 后端 + Dolby Vision 重塑着色器，实现 Android 7.1~15 全版本零链接冲突 + vo=gpu-next 杜比支持。
+# 生成 header-only 的 vulkan.pc（Libs 为空，严禁强链接 libvulkan.so），
+# 配合 -Dvk-proc-addr=disabled 与 mpv 运行时 dlopen("libvulkan.so") 动态加载，
+# 实现 Android 7.1~15 全版本零链接冲突 + Android 10+ 真 HDR10 Vulkan 渲染。
+mkdir -p "$prefix_dir"/lib/pkgconfig
+cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<"END"
+Name: Vulkan
+Description: Android NDK Vulkan headers (dynamic dlopen loader)
+Version: 1.3.290
+Cflags:
+Libs:
+END
+
 meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	--prefer-static \
 	--default-library static \
 	--prefix=$prefix_dir \
-	-Dvulkan=disabled \
+	-Dvulkan=enabled \
 	-Dvk-proc-addr=disabled \
 	-Dopengl=enabled \
 	-Ddovi=enabled \
-	-Dshaderc=disabled \
+	-Dshaderc=enabled \
 	-Dglslang=disabled \
 	-Ddemos=false \
 	-Dtests=false
