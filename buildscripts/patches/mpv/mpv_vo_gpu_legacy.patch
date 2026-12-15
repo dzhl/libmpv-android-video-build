@@ -38,10 +38,10 @@ index c9cde30..5df649a 100644
  #endif
 diff --git a/video/out/vo_gpu_legacy.c b/video/out/vo_gpu_legacy.c
 new file mode 100644
-index 0000000..7b3f59a
+index 0000000..07300dc
 --- /dev/null
 +++ b/video/out/vo_gpu_legacy.c
-@@ -0,0 +1,1460 @@
+@@ -0,0 +1,1471 @@
 +/*
 + * Android Legacy GLES 2.0 Zero-Copy & Software Video Output (vo=gpu-legacy)
 + *
@@ -522,13 +522,24 @@ index 0000000..7b3f59a
 +    p->cached_dovi = *d;
 +    p->has_cached_dovi = true;
 +
++    // Dolby Vision always outputs BT.2020-referred HPE LMS; left-multiply by
++    // inverse LMS->BT.2020 RGB matrix (exact match with libplacebo colorspace.c).
++    static const float dovi_lms2rgb[3][3] = {
++        {  3.06441879f, -2.16597676f,  0.10155818f },
++        { -0.65612108f,  1.78554118f, -0.12943749f },
++        {  0.01736321f, -0.04725154f,  1.03004253f },
++    };
 +    p->dovi_offset[0] = d->nonlinear_offset[0];
 +    p->dovi_offset[1] = d->nonlinear_offset[1];
 +    p->dovi_offset[2] = d->nonlinear_offset[2];
 +    for (int col = 0; col < 3; col++) {
 +        for (int row = 0; row < 3; row++) {
 +            p->dovi_nonlinear_col[col * 3 + row] = d->nonlinear.m[row][col];
-+            p->dovi_linear_col[col * 3 + row] = d->linear.m[row][col];
++            float sum = 0.0f;
++            for (int k = 0; k < 3; k++) {
++                sum += dovi_lms2rgb[row][k] * d->linear.m[k][col];
++            }
++            p->dovi_linear_col[col * 3 + row] = sum;
 +        }
 +    }
 +
