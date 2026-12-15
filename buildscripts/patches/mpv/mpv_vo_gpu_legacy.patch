@@ -38,17 +38,19 @@ index c9cde30..5df649a 100644
  #endif
 diff --git a/video/out/vo_gpu_legacy.c b/video/out/vo_gpu_legacy.c
 new file mode 100644
-index 0000000..eb21b77
+index 0000000..7b3f59a
 --- /dev/null
 +++ b/video/out/vo_gpu_legacy.c
-@@ -0,0 +1,1140 @@
+@@ -0,0 +1,1460 @@
 +/*
-+ * Android Legacy GLES 2.0 Zero-Copy Video Output (vo=gpu-legacy)
++ * Android Legacy GLES 2.0 Zero-Copy & Software Video Output (vo=gpu-legacy)
 + *
-+ * Uses Android SurfaceTexture (GL_TEXTURE_EXTERNAL_OES) + EGL 1.4 / GLES 2.0
-+ * for zero-copy hardware decoding (hwdec=mediacodec) on older Android/Mali-450
-+ * devices, with a single-pass analytic shader for SDR / HDR10 / HLG / DV Profile 5
-+ * (including per-frame RPU 1D polynomial reshape LUT + matrices + adaptive OES
++ * Supports both:
++ *  - Hardware zero-copy (IMGFMT_MEDIACODEC) via Android SurfaceTexture (OES)
++ *  - Software decode (IMGFMT_420P / IMGFMT_NV12) via GLES 2.0 LUMINANCE textures
++ *
++ * Includes single-pass GLES 2.0 analytic shaders for SDR / HDR10 / HLG / DV P5
++ * (with per-frame RPU 1D polynomial reshape LUT + matrices + adaptive OES
 + * inverse matrix), aspect/panscan/rotation support, and native mpv OSD blending.
 + */
 +
@@ -72,6 +74,7 @@ index 0000000..eb21b77
 +#include "options/options.h"
 +#include "sub/osd.h"
 +#include "video/hwdec.h"
++#include "video/img_format.h"
 +#include "video/mp_image.h"
 +#include "video/out/android_common.h"
 +#include "vo.h"
@@ -138,8 +141,6 @@ index 0000000..eb21b77
 +    "}\n"
 +    "\n"
 +    "vec3 tonemap_sdr(vec3 lin) {\n"
-+    "    // pq_eotf output 1.0 = 10000 nits; scale so 203 nits ref white ~= 1.22\n"
-+    "    // Extended Reinhard shoulder keeps 100-203 nits bright & natural without clipping highlights.\n"
 +    "    vec3 x = max(lin, vec3(0.0)) * 60.0;\n"
 +    "    const float w2 = 16.0;\n"
 +    "    vec3 mapped = (x * (1.0 + x / w2)) / (1.0 + x);\n"
@@ -162,21 +163,17 @@ index 0000000..eb21b77
 +    "        gl_FragColor = vec4(tonemap_sdr(lin), 1.0);\n"
 +    "        return;\n"
 +    "    }\n"
-+    "    // Mode 3: Dolby Vision Profile 5 (IPTPQc2, full range).\n"
-+    "    // 1) Invert Android OES default Limited YCbCr->RGB back to raw full-range [0,1] IPT.\n"
 +    "    vec3 ycbcr_lim = uOesInvMatrix * rgb;\n"
 +    "    vec3 ipt_raw = clamp(vec3(\n"
 +    "        (ycbcr_lim.x * 219.0 +  16.0) / 255.0,\n"
 +    "        (ycbcr_lim.y * 224.0 + 128.0) / 255.0,\n"
 +    "        (ycbcr_lim.z * 224.0 + 128.0) / 255.0\n"
 +    "    ), 0.0, 1.0);\n"
-+    "    // 2) Apply per-frame RPU 1D polynomial reshape LUT (256x1 RGBA, GL_LINEAR).\n"
 +    "    vec3 ipt = vec3(\n"
 +    "        texture2D(uReshapeLut, vec2(ipt_raw.x, 0.5)).r,\n"
 +    "        texture2D(uReshapeLut, vec2(ipt_raw.y, 0.5)).g,\n"
 +    "        texture2D(uReshapeLut, vec2(ipt_raw.z, 0.5)).b\n"
 +    "    );\n"
-+    "    // 3) Apply RPU IPT -> LMS' -> PQ EOTF -> linear BT.2020 -> BT.709 -> SDR.\n"
 +    "    vec3 lms_pq = uDoviNonlinear * (ipt - uDoviOffset);\n"
 +    "    vec3 lms = pq_eotf(lms_pq);\n"
 +    "    vec3 lin2020 = max(uDoviLinear * lms, vec3(0.0));\n"
@@ -184,13 +181,120 @@ index 0000000..eb21b77
 +    "    gl_FragColor = vec4(tonemap_sdr(lin709), 1.0);\n"
 +    "}\n";
 +
-+static const char *VERT_OSD_SRC =
++static const char *VERT_SIMPLE_SRC =
 +    "attribute vec2 aPos;\n"
 +    "attribute vec2 aTex;\n"
 +    "varying vec2 vTex;\n"
 +    "void main() {\n"
 +    "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
 +    "    vTex = aTex;\n"
++    "}\n";
++
++static const char *FRAG_SW_SRC =
++    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
++    "precision highp float;\n"
++    "#else\n"
++    "precision mediump float;\n"
++    "#endif\n"
++    "uniform sampler2D uTexY;\n"
++    "uniform sampler2D uTexU;\n"
++    "uniform sampler2D uTexV;\n"
++    "uniform sampler2D uReshapeLut;\n"
++    "uniform int uSwFormat;\n"    /* 0=420P, 1=NV12 */
++    "uniform int uColorMode;\n"   /* 0=SDR, 1=PQ, 2=HLG, 3=DV_P5 */
++    "uniform int uIsFullRange;\n" /* 0=Limited, 1=Full */
++    "uniform mat3 uYuvToRgb;\n"
++    "uniform vec3 uDoviOffset;\n"
++    "uniform mat3 uDoviNonlinear;\n"
++    "uniform mat3 uDoviLinear;\n"
++    "varying vec2 vTex;\n"
++    "\n"
++    "vec3 pq_eotf(vec3 x) {\n"
++    "    vec3 p = clamp(x, 0.0, 1.0);\n"
++    "    const float m1 = 0.1593017578125;\n"
++    "    const float m2 = 78.84375;\n"
++    "    const float c1 = 0.8359375;\n"
++    "    const float c2 = 18.8515625;\n"
++    "    const float c3 = 18.6875;\n"
++    "    vec3 pm = pow(max(p, vec3(0.0)), vec3(1.0 / m2));\n"
++    "    vec3 num = max(pm - c1, vec3(0.0));\n"
++    "    vec3 den = max(c2 - c3 * pm, vec3(1e-6));\n"
++    "    return pow(num / den, vec3(1.0 / m1));\n"
++    "}\n"
++    "\n"
++    "vec3 hlg_eotf(vec3 x) {\n"
++    "    vec3 p = clamp(x, 0.0, 1.0);\n"
++    "    vec3 lo = p * p / 3.0;\n"
++    "    vec3 hi = (exp((p - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;\n"
++    "    return vec3(\n"
++    "        p.r <= 0.5 ? lo.r : hi.r,\n"
++    "        p.g <= 0.5 ? lo.g : hi.g,\n"
++    "        p.b <= 0.5 ? lo.b : hi.b\n"
++    "    );\n"
++    "}\n"
++    "\n"
++    "vec3 bt2020_to_bt709(vec3 c) {\n"
++    "    const mat3 m = mat3(\n"
++    "         1.6604910, -0.1245505, -0.0181508,\n"
++    "        -0.5876411,  1.1328999, -0.1005789,\n"
++    "        -0.0728499, -0.0083494,  1.1187297\n"
++    "    );\n"
++    "    return max(m * c, vec3(0.0));\n"
++    "}\n"
++    "\n"
++    "vec3 tonemap_sdr(vec3 lin) {\n"
++    "    vec3 x = max(lin, vec3(0.0)) * 60.0;\n"
++    "    const float w2 = 16.0;\n"
++    "    vec3 mapped = (x * (1.0 + x / w2)) / (1.0 + x);\n"
++    "    return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));\n"
++    "}\n"
++    "\n"
++    "void main() {\n"
++    "    float y = texture2D(uTexY, vTex).r;\n"
++    "    float u;\n"
++    "    float v;\n"
++    "    if (uSwFormat == 1) {\n"
++    "        vec4 uv = texture2D(uTexU, vTex);\n"
++    "        u = uv.r;\n"
++    "        v = uv.a;\n"
++    "    } else {\n"
++    "        u = texture2D(uTexU, vTex).r;\n"
++    "        v = texture2D(uTexV, vTex).r;\n"
++    "    }\n"
++    "    if (uColorMode == 3) {\n"
++    "        vec3 ipt_raw = clamp(vec3(y, u, v), 0.0, 1.0);\n"
++    "        vec3 ipt = vec3(\n"
++    "            texture2D(uReshapeLut, vec2(ipt_raw.x, 0.5)).r,\n"
++    "            texture2D(uReshapeLut, vec2(ipt_raw.y, 0.5)).g,\n"
++    "            texture2D(uReshapeLut, vec2(ipt_raw.z, 0.5)).b\n"
++    "        );\n"
++    "        vec3 lms_pq = uDoviNonlinear * (ipt - uDoviOffset);\n"
++    "        vec3 lms = pq_eotf(lms_pq);\n"
++    "        vec3 lin2020 = max(uDoviLinear * lms, vec3(0.0));\n"
++    "        vec3 lin709 = bt2020_to_bt709(lin2020);\n"
++    "        gl_FragColor = vec4(tonemap_sdr(lin709), 1.0);\n"
++    "        return;\n"
++    "    }\n"
++    "    if (uIsFullRange == 0) {\n"
++    "        y = (y - 16.0 / 255.0) * (255.0 / 219.0);\n"
++    "        u = (u - 128.0 / 255.0) * (255.0 / 224.0);\n"
++    "        v = (v - 128.0 / 255.0) * (255.0 / 224.0);\n"
++    "    } else {\n"
++    "        u = u - 0.5;\n"
++    "        v = v - 0.5;\n"
++    "    }\n"
++    "    vec3 rgb = clamp(uYuvToRgb * vec3(y, u, v), 0.0, 1.0);\n"
++    "    if (uColorMode == 0) {\n"
++    "        gl_FragColor = vec4(rgb, 1.0);\n"
++    "        return;\n"
++    "    }\n"
++    "    if (uColorMode == 1) {\n"
++    "        vec3 lin = bt2020_to_bt709(pq_eotf(rgb));\n"
++    "        gl_FragColor = vec4(tonemap_sdr(lin), 1.0);\n"
++    "        return;\n"
++    "    }\n"
++    "    vec3 lin = bt2020_to_bt709(hlg_eotf(rgb)) * 0.25;\n"
++    "    gl_FragColor = vec4(tonemap_sdr(lin), 1.0);\n"
 +    "}\n";
 +
 +static const char *FRAG_OSD_SRC =
@@ -210,6 +314,7 @@ index 0000000..eb21b77
 +    EGLSurface egl_surface;
 +    EGLConfig egl_config;
 +
++    // Hardware OES program
 +    GLuint video_prog;
 +    GLint video_a_pos;
 +    GLint video_a_tex;
@@ -224,6 +329,33 @@ index 0000000..eb21b77
 +    GLuint oes_tex;
 +    GLuint reshape_tex;
 +
++    // Software YUV program
++    GLuint sw_prog;
++    GLint sw_a_pos;
++    GLint sw_a_tex;
++    GLint sw_u_tex_y;
++    GLint sw_u_tex_u;
++    GLint sw_u_tex_v;
++    GLint sw_u_reshape_lut;
++    GLint sw_u_format;
++    GLint sw_u_mode;
++    GLint sw_u_full_range;
++    GLint sw_u_yuv_to_rgb;
++    GLint sw_u_dovi_offset;
++    GLint sw_u_dovi_nonlinear;
++    GLint sw_u_dovi_linear;
++    GLuint sw_tex[3];
++    int sw_tex_w[3];
++    int sw_tex_h[3];
++    GLenum sw_tex_fmt[3];
++    uint8_t *sw_upload_buf;
++    size_t sw_upload_cap;
++    int sw_format_flag; // 0=420P, 1=NV12
++    int sw_full_range;
++    float yuv_to_rgb_col[9];
++    bool active_is_sw;
++
++    // OSD program
 +    GLuint osd_prog;
 +    GLint osd_a_pos;
 +    GLint osd_a_tex;
@@ -281,28 +413,42 @@ index 0000000..eb21b77
 +    p->oes_inv_col[6] = (float)kb;   p->oes_inv_col[7] = (float)cb_b; p->oes_inv_col[8] = (float)cr_b;
 +}
 +
-+static void update_oes_inv_matrix_from_params(struct priv *p, const struct mp_image_params *par)
++static void set_yuv_to_rgb_matrix(struct priv *p, double kr, double kb)
 +{
++    double kg = 1.0 - kr - kb;
++    double r_v =  2.0 * (1.0 - kr);
++    double g_u = -2.0 * kb * (1.0 - kb) / kg;
++    double g_v = -2.0 * kr * (1.0 - kr) / kg;
++    double b_u =  2.0 * (1.0 - kb);
++
++    // Column-major for GLES2: [1, 0, r_v; 1, g_u, g_v; 1, b_u, 0]
++    p->yuv_to_rgb_col[0] = 1.0f;       p->yuv_to_rgb_col[1] = 1.0f;       p->yuv_to_rgb_col[2] = 1.0f;
++    p->yuv_to_rgb_col[3] = 0.0f;       p->yuv_to_rgb_col[4] = (float)g_u; p->yuv_to_rgb_col[5] = (float)b_u;
++    p->yuv_to_rgb_col[6] = (float)r_v; p->yuv_to_rgb_col[7] = (float)g_v; p->yuv_to_rgb_col[8] = 0.0f;
++}
++
++static void update_color_matrices_from_params(struct priv *p, const struct mp_image_params *par)
++{
++    double kr = 0.2126, kb = 0.0722; // BT.709 default
 +    if (par) {
-+        if (par->sys_orig == PL_COLOR_SYSTEM_BT_601) {
-+            set_oes_inv_matrix(p, 0.2990, 0.1140);
-+            return;
++        enum pl_color_system sys = par->repr.sys;
++        if (sys == PL_COLOR_SYSTEM_DOLBYVISION)
++            sys = par->sys_orig;
++        if (sys == PL_COLOR_SYSTEM_BT_601) {
++            kr = 0.2990; kb = 0.1140;
++        } else if (sys == PL_COLOR_SYSTEM_BT_2020_NC) {
++            kr = 0.2627; kb = 0.0593;
++        } else if (sys == PL_COLOR_SYSTEM_BT_709) {
++            kr = 0.2126; kb = 0.0722;
++        } else if (par->w > 0 && par->h > 0 && par->w < 1280 && par->h < 720) {
++            kr = 0.2990; kb = 0.1140; // SD -> BT.601
 +        }
-+        if (par->sys_orig == PL_COLOR_SYSTEM_BT_2020_NC) {
-+            set_oes_inv_matrix(p, 0.2627, 0.0593);
-+            return;
-+        }
-+        if (par->sys_orig == PL_COLOR_SYSTEM_BT_709) {
-+            set_oes_inv_matrix(p, 0.2126, 0.0722);
-+            return;
-+        }
-+        // Fallback matching Android AOSP ColorUtils default by resolution
-+        if (par->w > 0 && par->h > 0 && par->w < 1280 && par->h < 720) {
-+            set_oes_inv_matrix(p, 0.2990, 0.1140); // SD -> BT.601
-+            return;
-+        }
++        p->sw_full_range = (par->repr.levels == PL_COLOR_LEVELS_FULL) ? 1 : 0;
++    } else {
++        p->sw_full_range = 0;
 +    }
-+    set_oes_inv_matrix(p, 0.2126, 0.0722); // HD/4K -> BT.709
++    set_oes_inv_matrix(p, kr, kb);
++    set_yuv_to_rgb_matrix(p, kr, kb);
 +}
 +
 +static void set_identity_reshape_lut(struct priv *p)
@@ -332,7 +478,6 @@ index 0000000..eb21b77
 +    }
 +
 +    if (comp->method[seg] == 0) {
-+        // 1D polynomial: c0 + c1*x + c2*x^2
 +        float y = comp->poly_coeffs[seg][0] +
 +                  comp->poly_coeffs[seg][1] * x +
 +                  comp->poly_coeffs[seg][2] * x * x;
@@ -340,8 +485,6 @@ index 0000000..eb21b77
 +        if (y > 1.0f) y = 1.0f;
 +        return y;
 +    }
-+
-+    // For MMR (method == 1), keep safe identity fallback on 1D axis
 +    return x;
 +}
 +
@@ -361,12 +504,13 @@ index 0000000..eb21b77
 +
 +    set_identity_reshape_lut(p);
 +    set_oes_inv_matrix(p, 0.2126, 0.0722);
++    set_yuv_to_rgb_matrix(p, 0.2126, 0.0722);
 +}
 +
 +static void update_dovi_from_params(struct vo *vo, const struct mp_image_params *par)
 +{
 +    struct priv *p = vo->priv;
-+    update_oes_inv_matrix_from_params(p, par);
++    update_color_matrices_from_params(p, par);
 +
 +    if (!par || !par->repr.dovi)
 +        return;
@@ -542,8 +686,9 @@ index 0000000..eb21b77
 +    eglSwapInterval(p->egl_display, 1);
 +
 +    p->video_prog = link_program(vo, VERT_VIDEO_SRC, FRAG_VIDEO_SRC);
-+    p->osd_prog = link_program(vo, VERT_OSD_SRC, FRAG_OSD_SRC);
-+    if (!p->video_prog || !p->osd_prog)
++    p->sw_prog = link_program(vo, VERT_SIMPLE_SRC, FRAG_SW_SRC);
++    p->osd_prog = link_program(vo, VERT_SIMPLE_SRC, FRAG_OSD_SRC);
++    if (!p->video_prog || !p->sw_prog || !p->osd_prog)
 +        return false;
 +
 +    p->video_a_pos = glGetAttribLocation(p->video_prog, "aPos");
@@ -557,6 +702,20 @@ index 0000000..eb21b77
 +    p->video_u_dovi_nonlinear = glGetUniformLocation(p->video_prog, "uDoviNonlinear");
 +    p->video_u_dovi_linear = glGetUniformLocation(p->video_prog, "uDoviLinear");
 +
++    p->sw_a_pos = glGetAttribLocation(p->sw_prog, "aPos");
++    p->sw_a_tex = glGetAttribLocation(p->sw_prog, "aTex");
++    p->sw_u_tex_y = glGetUniformLocation(p->sw_prog, "uTexY");
++    p->sw_u_tex_u = glGetUniformLocation(p->sw_prog, "uTexU");
++    p->sw_u_tex_v = glGetUniformLocation(p->sw_prog, "uTexV");
++    p->sw_u_reshape_lut = glGetUniformLocation(p->sw_prog, "uReshapeLut");
++    p->sw_u_format = glGetUniformLocation(p->sw_prog, "uSwFormat");
++    p->sw_u_mode = glGetUniformLocation(p->sw_prog, "uColorMode");
++    p->sw_u_full_range = glGetUniformLocation(p->sw_prog, "uIsFullRange");
++    p->sw_u_yuv_to_rgb = glGetUniformLocation(p->sw_prog, "uYuvToRgb");
++    p->sw_u_dovi_offset = glGetUniformLocation(p->sw_prog, "uDoviOffset");
++    p->sw_u_dovi_nonlinear = glGetUniformLocation(p->sw_prog, "uDoviNonlinear");
++    p->sw_u_dovi_linear = glGetUniformLocation(p->sw_prog, "uDoviLinear");
++
 +    p->osd_a_pos = glGetAttribLocation(p->osd_prog, "aPos");
 +    p->osd_a_tex = glGetAttribLocation(p->osd_prog, "aTex");
 +    p->osd_u_tex = glGetUniformLocation(p->osd_prog, "uOsdTex");
@@ -568,6 +727,16 @@ index 0000000..eb21b77
 +    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 +    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 +    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
++
++    glGenTextures(3, p->sw_tex);
++    for (int i = 0; i < 3; i++) {
++        glBindTexture(GL_TEXTURE_2D, p->sw_tex[i]);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    }
++    glBindTexture(GL_TEXTURE_2D, 0);
 +
 +    glGenTextures(1, &p->reshape_tex);
 +    glBindTexture(GL_TEXTURE_2D, p->reshape_tex);
@@ -588,7 +757,7 @@ index 0000000..eb21b77
 +    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 +    glBindTexture(GL_TEXTURE_2D, 0);
 +
-+    MP_INFO(vo, "gpu-legacy initialized EGL1.4/GLES2.0 (renderer=%s)\n",
++    MP_INFO(vo, "gpu-legacy initialized EGL1.4/GLES2.0 HW+SW (renderer=%s)\n",
 +            (const char *)glGetString(GL_RENDERER));
 +    return true;
 +}
@@ -697,6 +866,68 @@ index 0000000..eb21b77
 +    if (par->color.transfer == PL_COLOR_TRC_HLG)
 +        return 2;
 +    return 0;
++}
++
++static void upload_sw_plane(struct priv *p, int idx, GLenum gl_fmt, int bpp,
++                            int w, int h, const uint8_t *src, int stride)
++{
++    if (!src || w <= 0 || h <= 0)
++        return;
++
++    size_t row_bytes = (size_t)w * (size_t)bpp;
++    const uint8_t *upload_ptr = src;
++    if (stride != (int)row_bytes) {
++        size_t need = row_bytes * (size_t)h;
++        if (need > p->sw_upload_cap) {
++            uint8_t *nbuf = talloc_realloc_size(p, p->sw_upload_buf, need);
++            if (!nbuf)
++                return;
++            p->sw_upload_buf = nbuf;
++            p->sw_upload_cap = need;
++        }
++        for (int y = 0; y < h; y++) {
++            memcpy(p->sw_upload_buf + (size_t)y * row_bytes,
++                   src + (size_t)y * (size_t)stride, row_bytes);
++        }
++        upload_ptr = p->sw_upload_buf;
++    }
++
++    glActiveTexture(GL_TEXTURE0 + idx);
++    glBindTexture(GL_TEXTURE_2D, p->sw_tex[idx]);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    if (p->sw_tex_w[idx] != w || p->sw_tex_h[idx] != h || p->sw_tex_fmt[idx] != gl_fmt) {
++        glTexImage2D(GL_TEXTURE_2D, 0, gl_fmt, w, h, 0, gl_fmt,
++                     GL_UNSIGNED_BYTE, upload_ptr);
++        p->sw_tex_w[idx] = w;
++        p->sw_tex_h[idx] = h;
++        p->sw_tex_fmt[idx] = gl_fmt;
++    } else {
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, gl_fmt,
++                        GL_UNSIGNED_BYTE, upload_ptr);
++    }
++}
++
++static void upload_sw_frame(struct priv *p, struct mp_image *mpi)
++{
++    if (!mpi || mpi->w <= 0 || mpi->h <= 0)
++        return;
++    int w = mpi->w;
++    int h = mpi->h;
++    int cw = (w + 1) / 2;
++    int ch = (h + 1) / 2;
++
++    if (mpi->imgfmt == IMGFMT_NV12) {
++        p->sw_format_flag = 1;
++        upload_sw_plane(p, 0, GL_LUMINANCE, 1, w, h, mpi->planes[0], mpi->stride[0]);
++        upload_sw_plane(p, 1, GL_LUMINANCE_ALPHA, 2, cw, ch, mpi->planes[1], mpi->stride[1]);
++    } else {
++        p->sw_format_flag = 0;
++        upload_sw_plane(p, 0, GL_LUMINANCE, 1, w, h, mpi->planes[0], mpi->stride[0]);
++        upload_sw_plane(p, 1, GL_LUMINANCE, 1, cw, ch, mpi->planes[1], mpi->stride[1]);
++        upload_sw_plane(p, 2, GL_LUMINANCE, 1, cw, ch, mpi->planes[2], mpi->stride[2]);
++    }
++    p->active_is_sw = true;
++    p->has_video_frame = true;
 +}
 +
 +static void update_osd_texture(struct vo *vo, struct mp_image *mpi)
@@ -810,6 +1041,7 @@ index 0000000..eb21b77
 +        }
 +    }
 +
++    glActiveTexture(GL_TEXTURE0);
 +    glBindTexture(GL_TEXTURE_2D, p->osd_tex);
 +    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 +    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, cw, ch, 0, GL_RGBA,
@@ -832,6 +1064,42 @@ index 0000000..eb21b77
 +        if (ew > 0 && eh > 0) {
 +            p->surf_w = ew;
 +            p->surf_h = eh;
++        }
++    }
++}
++
++static void fill_texcoords_for_rotation(GLfloat out[8], int rot, bool flip_y)
++{
++    // Base vertices: BL(-sx,-sy), BR(+sx,-sy), TL(-sx,+sy), TR(+sx,+sy)
++    if (!flip_y) {
++        // OES path (uTexMatrix handles Android Y-flip)
++        if (rot == 90) {
++            GLfloat t[8] = { 1.0f, 0.0f,  1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 1.0f };
++            memcpy(out, t, sizeof(t));
++        } else if (rot == 180) {
++            GLfloat t[8] = { 1.0f, 1.0f,  0.0f, 1.0f,  1.0f, 0.0f,  0.0f, 0.0f };
++            memcpy(out, t, sizeof(t));
++        } else if (rot == 270) {
++            GLfloat t[8] = { 0.0f, 1.0f,  0.0f, 0.0f,  1.0f, 1.0f,  1.0f, 0.0f };
++            memcpy(out, t, sizeof(t));
++        } else {
++            GLfloat t[8] = { 0.0f, 0.0f,  1.0f, 0.0f,  0.0f, 1.0f,  1.0f, 1.0f };
++            memcpy(out, t, sizeof(t));
++        }
++    } else {
++        // SW path (row 0 is top of image)
++        if (rot == 90) {
++            GLfloat t[8] = { 1.0f, 1.0f,  1.0f, 0.0f,  0.0f, 1.0f,  0.0f, 0.0f };
++            memcpy(out, t, sizeof(t));
++        } else if (rot == 180) {
++            GLfloat t[8] = { 1.0f, 0.0f,  0.0f, 0.0f,  1.0f, 1.0f,  0.0f, 1.0f };
++            memcpy(out, t, sizeof(t));
++        } else if (rot == 270) {
++            GLfloat t[8] = { 0.0f, 0.0f,  0.0f, 1.0f,  1.0f, 0.0f,  1.0f, 1.0f };
++            memcpy(out, t, sizeof(t));
++        } else {
++            GLfloat t[8] = { 0.0f, 1.0f,  1.0f, 1.0f,  0.0f, 0.0f,  1.0f, 0.0f };
++            memcpy(out, t, sizeof(t));
 +        }
 +    }
 +}
@@ -885,22 +1153,10 @@ index 0000000..eb21b77
 +             sx,  sy,
 +        };
 +        GLfloat texs[8];
-+        if (rot == 90) {
-+            GLfloat r90[8] = { 1.0f, 0.0f,  1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 1.0f };
-+            memcpy(texs, r90, sizeof(texs));
-+        } else if (rot == 180) {
-+            GLfloat r180[8] = { 1.0f, 1.0f,  0.0f, 1.0f,  1.0f, 0.0f,  0.0f, 0.0f };
-+            memcpy(texs, r180, sizeof(texs));
-+        } else if (rot == 270) {
-+            GLfloat r270[8] = { 0.0f, 1.0f,  0.0f, 0.0f,  1.0f, 1.0f,  1.0f, 0.0f };
-+            memcpy(texs, r270, sizeof(texs));
-+        } else {
-+            GLfloat r0[8] = { 0.0f, 0.0f,  1.0f, 0.0f,  0.0f, 1.0f,  1.0f, 1.0f };
-+            memcpy(texs, r0, sizeof(texs));
-+        }
++        fill_texcoords_for_rotation(texs, rot, p->active_is_sw);
 +
 +        if (p->reshape_lut_dirty && p->reshape_tex) {
-+            glActiveTexture(GL_TEXTURE1);
++            glActiveTexture(GL_TEXTURE3);
 +            glBindTexture(GL_TEXTURE_2D, p->reshape_tex);
 +            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 +            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, RESHAPE_LUT_SIZE, 1, GL_RGBA,
@@ -909,38 +1165,86 @@ index 0000000..eb21b77
 +        }
 +
 +        glDisable(GL_BLEND);
-+        glUseProgram(p->video_prog);
-+        glActiveTexture(GL_TEXTURE0);
-+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, p->oes_tex);
-+        glUniform1i(p->video_u_tex, 0);
++        if (!p->active_is_sw) {
++            glUseProgram(p->video_prog);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_EXTERNAL_OES, p->oes_tex);
++            glUniform1i(p->video_u_tex, 0);
 +
-+        glActiveTexture(GL_TEXTURE1);
-+        glBindTexture(GL_TEXTURE_2D, p->reshape_tex);
-+        if (p->video_u_reshape_lut >= 0)
-+            glUniform1i(p->video_u_reshape_lut, 1);
++            glActiveTexture(GL_TEXTURE3);
++            glBindTexture(GL_TEXTURE_2D, p->reshape_tex);
++            if (p->video_u_reshape_lut >= 0)
++                glUniform1i(p->video_u_reshape_lut, 3);
 +
-+        glUniformMatrix4fv(p->video_u_mtx, 1, GL_FALSE, tex_mtx);
-+        glUniform1i(p->video_u_mode, p->color_mode);
-+        if (p->video_u_oes_inv >= 0)
-+            glUniformMatrix3fv(p->video_u_oes_inv, 1, GL_FALSE, p->oes_inv_col);
-+        if (p->video_u_dovi_offset >= 0)
-+            glUniform3fv(p->video_u_dovi_offset, 1, p->dovi_offset);
-+        if (p->video_u_dovi_nonlinear >= 0)
-+            glUniformMatrix3fv(p->video_u_dovi_nonlinear, 1, GL_FALSE, p->dovi_nonlinear_col);
-+        if (p->video_u_dovi_linear >= 0)
-+            glUniformMatrix3fv(p->video_u_dovi_linear, 1, GL_FALSE, p->dovi_linear_col);
++            glUniformMatrix4fv(p->video_u_mtx, 1, GL_FALSE, tex_mtx);
++            glUniform1i(p->video_u_mode, p->color_mode);
++            if (p->video_u_oes_inv >= 0)
++                glUniformMatrix3fv(p->video_u_oes_inv, 1, GL_FALSE, p->oes_inv_col);
++            if (p->video_u_dovi_offset >= 0)
++                glUniform3fv(p->video_u_dovi_offset, 1, p->dovi_offset);
++            if (p->video_u_dovi_nonlinear >= 0)
++                glUniformMatrix3fv(p->video_u_dovi_nonlinear, 1, GL_FALSE, p->dovi_nonlinear_col);
++            if (p->video_u_dovi_linear >= 0)
++                glUniformMatrix3fv(p->video_u_dovi_linear, 1, GL_FALSE, p->dovi_linear_col);
 +
-+        glEnableVertexAttribArray(p->video_a_pos);
-+        glEnableVertexAttribArray(p->video_a_tex);
-+        glVertexAttribPointer(p->video_a_pos, 2, GL_FLOAT, GL_FALSE, 0, verts);
-+        glVertexAttribPointer(p->video_a_tex, 2, GL_FLOAT, GL_FALSE, 0, texs);
-+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-+        glDisableVertexAttribArray(p->video_a_pos);
-+        glDisableVertexAttribArray(p->video_a_tex);
-+        glActiveTexture(GL_TEXTURE1);
-+        glBindTexture(GL_TEXTURE_2D, 0);
-+        glActiveTexture(GL_TEXTURE0);
-+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
++            glEnableVertexAttribArray(p->video_a_pos);
++            glEnableVertexAttribArray(p->video_a_tex);
++            glVertexAttribPointer(p->video_a_pos, 2, GL_FLOAT, GL_FALSE, 0, verts);
++            glVertexAttribPointer(p->video_a_tex, 2, GL_FLOAT, GL_FALSE, 0, texs);
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++            glDisableVertexAttribArray(p->video_a_pos);
++            glDisableVertexAttribArray(p->video_a_tex);
++            glActiveTexture(GL_TEXTURE3);
++            glBindTexture(GL_TEXTURE_2D, 0);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
++        } else {
++            glUseProgram(p->sw_prog);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_2D, p->sw_tex[0]);
++            glUniform1i(p->sw_u_tex_y, 0);
++
++            glActiveTexture(GL_TEXTURE1);
++            glBindTexture(GL_TEXTURE_2D, p->sw_tex[1]);
++            glUniform1i(p->sw_u_tex_u, 1);
++
++            glActiveTexture(GL_TEXTURE2);
++            glBindTexture(GL_TEXTURE_2D, p->sw_tex[2]);
++            glUniform1i(p->sw_u_tex_v, 2);
++
++            glActiveTexture(GL_TEXTURE3);
++            glBindTexture(GL_TEXTURE_2D, p->reshape_tex);
++            if (p->sw_u_reshape_lut >= 0)
++                glUniform1i(p->sw_u_reshape_lut, 3);
++
++            glUniform1i(p->sw_u_format, p->sw_format_flag);
++            glUniform1i(p->sw_u_mode, p->color_mode);
++            glUniform1i(p->sw_u_full_range, p->sw_full_range);
++            if (p->sw_u_yuv_to_rgb >= 0)
++                glUniformMatrix3fv(p->sw_u_yuv_to_rgb, 1, GL_FALSE, p->yuv_to_rgb_col);
++            if (p->sw_u_dovi_offset >= 0)
++                glUniform3fv(p->sw_u_dovi_offset, 1, p->dovi_offset);
++            if (p->sw_u_dovi_nonlinear >= 0)
++                glUniformMatrix3fv(p->sw_u_dovi_nonlinear, 1, GL_FALSE, p->dovi_nonlinear_col);
++            if (p->sw_u_dovi_linear >= 0)
++                glUniformMatrix3fv(p->sw_u_dovi_linear, 1, GL_FALSE, p->dovi_linear_col);
++
++            glEnableVertexAttribArray(p->sw_a_pos);
++            glEnableVertexAttribArray(p->sw_a_tex);
++            glVertexAttribPointer(p->sw_a_pos, 2, GL_FLOAT, GL_FALSE, 0, verts);
++            glVertexAttribPointer(p->sw_a_tex, 2, GL_FLOAT, GL_FALSE, 0, texs);
++            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++            glDisableVertexAttribArray(p->sw_a_pos);
++            glDisableVertexAttribArray(p->sw_a_tex);
++            glActiveTexture(GL_TEXTURE3);
++            glBindTexture(GL_TEXTURE_2D, 0);
++            glActiveTexture(GL_TEXTURE2);
++            glBindTexture(GL_TEXTURE_2D, 0);
++            glActiveTexture(GL_TEXTURE1);
++            glBindTexture(GL_TEXTURE_2D, 0);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_2D, 0);
++        }
 +    }
 +
 +    if (p->osd_has_content && p->osd_tex) {
@@ -1016,8 +1320,10 @@ index 0000000..eb21b77
 +        if (p->egl_context != EGL_NO_CONTEXT && p->egl_surface != EGL_NO_SURFACE) {
 +            eglMakeCurrent(p->egl_display, p->egl_surface, p->egl_surface, p->egl_context);
 +            if (p->video_prog) glDeleteProgram(p->video_prog);
++            if (p->sw_prog) glDeleteProgram(p->sw_prog);
 +            if (p->osd_prog) glDeleteProgram(p->osd_prog);
 +            if (p->oes_tex) glDeleteTextures(1, &p->oes_tex);
++            if (p->sw_tex[0]) glDeleteTextures(3, p->sw_tex);
 +            if (p->reshape_tex) glDeleteTextures(1, &p->reshape_tex);
 +            if (p->osd_tex) glDeleteTextures(1, &p->osd_tex);
 +        }
@@ -1079,8 +1385,11 @@ index 0000000..eb21b77
 +        p->par_h = frame->current->params.p_h;
 +        p->rotate = frame->current->params.rotate;
 +        p->color_mode = detect_color_mode(&frame->current->params);
-+        if (p->color_mode == 3)
++        if (p->color_mode == 3) {
 +            update_dovi_from_params(vo, &frame->current->params);
++        } else {
++            update_color_matrices_from_params(p, &frame->current->params);
++        }
 +        if (!frame->redraw && !frame->repeat)
 +            mpi = mp_image_new_ref(frame->current);
 +    }
@@ -1101,15 +1410,21 @@ index 0000000..eb21b77
 +    };
 +
 +    if (p->next_image) {
-+        AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)p->next_image->planes[3];
-+        if (buffer) {
-+            av_mediacodec_release_buffer(buffer, 1);
-+            p->has_video_frame = true;
++        if (p->next_image->imgfmt == IMGFMT_MEDIACODEC) {
++            AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)p->next_image->planes[3];
++            if (buffer) {
++                av_mediacodec_release_buffer(buffer, 1);
++                p->active_is_sw = false;
++                p->has_video_frame = true;
++            }
++        } else if (p->next_image->imgfmt == IMGFMT_420P ||
++                   p->next_image->imgfmt == IMGFMT_NV12) {
++            upload_sw_frame(p, p->next_image);
 +        }
 +        mp_image_unrefp(&p->next_image);
 +    }
 +
-+    if (p->has_video_frame && p->jvm && p->surface_texture) {
++    if (p->has_video_frame && !p->active_is_sw && p->jvm && p->surface_texture) {
 +        bool attached = false;
 +        JNIEnv *env = attach_jni(p->jvm, &attached);
 +        if (env) {
@@ -1132,7 +1447,9 @@ index 0000000..eb21b77
 +
 +static int query_format(struct vo *vo, int format)
 +{
-+    return format == IMGFMT_MEDIACODEC;
++    return format == IMGFMT_MEDIACODEC ||
++           format == IMGFMT_420P ||
++           format == IMGFMT_NV12;
 +}
 +
 +static int reconfig(struct vo *vo, struct mp_image_params *params)
@@ -1145,11 +1462,14 @@ index 0000000..eb21b77
 +        p->par_h = params->p_h;
 +        p->rotate = params->rotate;
 +        p->color_mode = detect_color_mode(params);
-+        if (p->color_mode == 3)
++        if (p->color_mode == 3) {
 +            update_dovi_from_params(vo, params);
-+        MP_INFO(vo, "gpu-legacy reconfig %dx%d rot=%d color_mode=%d (sys=%d trc=%d)\n",
-+                params->w, params->h, p->rotate, p->color_mode,
-+                params->repr.sys, params->color.transfer);
++        } else {
++            update_color_matrices_from_params(p, params);
++        }
++        MP_INFO(vo, "gpu-legacy reconfig %dx%d fmt=%s rot=%d color_mode=%d (sys=%d trc=%d)\n",
++                params->w, params->h, params->imgfmt_name ? params->imgfmt_name : "?",
++                p->rotate, p->color_mode, params->repr.sys, params->color.transfer);
 +    }
 +    refresh_surface_size(vo);
 +    return 0;
@@ -1170,7 +1490,7 @@ index 0000000..eb21b77
 +}
 +
 +const struct vo_driver video_out_gpu_legacy = {
-+    .description = "Android Legacy GLES 2.0 SurfaceTexture Zero-Copy (with DV/HDR tone mapping)",
++    .description = "Android Legacy GLES 2.0 SurfaceTexture Zero-Copy + SW YUV (with DV/HDR tone mapping)",
 +    .name = "gpu-legacy",
 +    .caps = VO_CAP_NORETAIN,
 +    .preinit = preinit,
