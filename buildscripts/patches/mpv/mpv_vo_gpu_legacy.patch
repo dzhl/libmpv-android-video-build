@@ -38,17 +38,17 @@ index c9cde30..5df649a 100644
  #endif
 diff --git a/video/out/vo_gpu_legacy.c b/video/out/vo_gpu_legacy.c
 new file mode 100644
-index 0000000..2d134e2
+index 0000000..7f808fb
 --- /dev/null
 +++ b/video/out/vo_gpu_legacy.c
-@@ -0,0 +1,893 @@
+@@ -0,0 +1,961 @@
 +/*
 + * Android Legacy GLES 2.0 Zero-Copy Video Output (vo=gpu-legacy)
 + *
 + * Uses Android SurfaceTexture (GL_TEXTURE_EXTERNAL_OES) + EGL 1.4 / GLES 2.0
 + * for zero-copy hardware decoding (hwdec=mediacodec) on older Android/Mali-450
 + * devices, with a single-pass analytic shader for SDR / HDR10 / HLG / DV Profile 5
-+ * tone mapping and native mpv OSD/subtitle alpha blending.
++ * tone mapping (using per-frame RPU matrices when available) and native mpv OSD.
 + */
 +
 +#include <EGL/egl.h>
@@ -86,9 +86,16 @@ index 0000000..2d134e2
 +
 +static const char *FRAG_VIDEO_SRC =
 +    "#extension GL_OES_EGL_image_external : require\n"
++    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
++    "precision highp float;\n"
++    "#else\n"
 +    "precision mediump float;\n"
++    "#endif\n"
 +    "uniform samplerExternalOES uTex;\n"
 +    "uniform int uColorMode;\n" /* 0=SDR, 1=PQ(HDR10/DV8), 2=HLG, 3=DV_P5(IPT-PQ) */
++    "uniform vec3 uDoviOffset;\n"
++    "uniform mat3 uDoviNonlinear;\n"
++    "uniform mat3 uDoviLinear;\n"
 +    "varying vec2 vTex;\n"
 +    "\n"
 +    "vec3 pq_eotf(vec3 x) {\n"
@@ -124,14 +131,12 @@ index 0000000..2d134e2
 +    "    return max(m * c, vec3(0.0));\n"
 +    "}\n"
 +    "\n"
-+    "vec3 hable_partial(vec3 x) {\n"
-+    "    return ((x * (0.15 * x + 0.05) + 0.004) /\n"
-+    "            (x * (0.15 * x + 0.50) + 0.06)) - 0.02 / 0.30;\n"
-+    "}\n"
-+    "\n"
 +    "vec3 tonemap_sdr(vec3 lin) {\n"
-+    "    vec3 exposed = lin * 24.0;\n"
-+    "    vec3 mapped = hable_partial(exposed) / hable_partial(vec3(11.2));\n"
++    "    // pq_eotf output 1.0 = 10000 nits; scale so 203 nits ref white ~= 1.22\n"
++    "    // Extended Reinhard shoulder keeps 100-203 nits bright & natural without clipping highlights.\n"
++    "    vec3 x = max(lin, vec3(0.0)) * 60.0;\n"
++    "    const float w2 = 16.0;\n"
++    "    vec3 mapped = (x * (1.0 + x / w2)) / (1.0 + x);\n"
 +    "    return pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));\n"
 +    "}\n"
 +    "\n"
@@ -147,29 +152,24 @@ index 0000000..2d134e2
 +    "        return;\n"
 +    "    }\n"
 +    "    if (uColorMode == 2) {\n"
-+    "        vec3 lin = bt2020_to_bt709(hlg_eotf(rgb)) * 0.45;\n"
++    "        vec3 lin = bt2020_to_bt709(hlg_eotf(rgb)) * 0.25;\n"
 +    "        gl_FragColor = vec4(tonemap_sdr(lin), 1.0);\n"
 +    "        return;\n"
 +    "    }\n"
-+    "    // Mode 3: Dolby Vision Profile 5 (IPT-PQ) single-pass analytic approximation.\n"
-+    "    // 1) Invert Android OES default BT.709 YCbCr->RGB back to normalized Y/Cb/Cr (I, Ct, Cp).\n"
-+    "    float I  = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;\n"
-+    "    float Ct = -0.1146 * rgb.r - 0.3854 * rgb.g + 0.5000 * rgb.b;\n"
-+    "    float Cp =  0.5000 * rgb.r - 0.4542 * rgb.g - 0.0458 * rgb.b;\n"
-+    "    // 2) Dolby IPT-PQ -> non-linear LMS'\n"
-+    "    vec3 lms_pq = vec3(\n"
-+    "        I + 0.097569 * Ct + 0.205226 * Cp,\n"
-+    "        I - 0.113880 * Ct + 0.133217 * Cp,\n"
-+    "        I + 0.032615 * Ct - 0.676890 * Cp\n"
++    "    // Mode 3: Dolby Vision Profile 5 (IPTPQc2, full range).\n"
++    "    // 1) Invert Android OES default BT.709 Limited YCbCr->RGB back to raw full-range [0,1] IPT.\n"
++    "    float y_lim  =  0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;\n"
++    "    float cb_lim = -0.1146 * rgb.r - 0.3854 * rgb.g + 0.5000 * rgb.b;\n"
++    "    float cr_lim =  0.5000 * rgb.r - 0.4542 * rgb.g - 0.0458 * rgb.b;\n"
++    "    vec3 ipt_raw = vec3(\n"
++    "        (y_lim  * 219.0 +  16.0) / 255.0,\n"
++    "        (cb_lim * 224.0 + 128.0) / 255.0,\n"
++    "        (cr_lim * 224.0 + 128.0) / 255.0\n"
 +    "    );\n"
-+    "    // 3) PQ EOTF -> linear LMS -> linear BT.2020 -> BT.709 -> Hable SDR\n"
++    "    // 2) Apply RPU (or fallback standard) IPT -> LMS' -> PQ EOTF -> linear BT.2020 -> BT.709 -> SDR\n"
++    "    vec3 lms_pq = uDoviNonlinear * (ipt_raw - uDoviOffset);\n"
 +    "    vec3 lms = pq_eotf(lms_pq);\n"
-+    "    const mat3 lms_to_2020 = mat3(\n"
-+    "         3.43661, -0.79133, -0.02595,\n"
-+    "        -2.50645,  1.98360, -0.09891,\n"
-+    "         0.06985, -0.19227,  1.12486\n"
-+    "    );\n"
-+    "    vec3 lin2020 = max(lms_to_2020 * lms, vec3(0.0));\n"
++    "    vec3 lin2020 = max(uDoviLinear * lms, vec3(0.0));\n"
 +    "    vec3 lin709 = bt2020_to_bt709(lin2020);\n"
 +    "    gl_FragColor = vec4(tonemap_sdr(lin709), 1.0);\n"
 +    "}\n";
@@ -206,6 +206,9 @@ index 0000000..2d134e2
 +    GLint video_u_tex;
 +    GLint video_u_mtx;
 +    GLint video_u_mode;
++    GLint video_u_dovi_offset;
++    GLint video_u_dovi_nonlinear;
++    GLint video_u_dovi_linear;
 +    GLuint oes_tex;
 +
 +    GLuint osd_prog;
@@ -236,7 +239,59 @@ index 0000000..2d134e2
 +    int par_h;
 +    int color_mode;
 +    bool has_video_frame;
++    bool has_rpu_logged;
++
++    float dovi_offset[3];
++    float dovi_nonlinear_col[9];
++    float dovi_linear_col[9];
 +};
++
++static void set_default_dovi_matrices(struct priv *p)
++{
++    // Standard Dolby Vision Profile 5 (IPTPQc2) fallback matrices (column-major for GLES2)
++    p->dovi_offset[0] = 0.0f;
++    p->dovi_offset[1] = 0.5f;
++    p->dovi_offset[2] = 0.5f;
++
++    // Row-major IPT -> LMS':
++    // [1.0,  0.097569,  0.205226]
++    // [1.0, -0.113880,  0.133217]
++    // [1.0,  0.032615, -0.676890]
++    p->dovi_nonlinear_col[0] = 1.0f;      p->dovi_nonlinear_col[1] = 1.0f;      p->dovi_nonlinear_col[2] = 1.0f;
++    p->dovi_nonlinear_col[3] = 0.097569f; p->dovi_nonlinear_col[4] = -0.113880f; p->dovi_nonlinear_col[5] = 0.032615f;
++    p->dovi_nonlinear_col[6] = 0.205226f; p->dovi_nonlinear_col[7] = 0.133217f; p->dovi_nonlinear_col[8] = -0.676890f;
++
++    // Row-major LMS -> BT.2020:
++    // [ 3.43661, -2.50645,  0.06985]
++    // [-0.79133,  1.98360, -0.19227]
++    // [-0.02595, -0.09891,  1.12486]
++    p->dovi_linear_col[0] =  3.43661f; p->dovi_linear_col[1] = -0.79133f; p->dovi_linear_col[2] = -0.02595f;
++    p->dovi_linear_col[3] = -2.50645f; p->dovi_linear_col[4] =  1.98360f; p->dovi_linear_col[5] = -0.09891f;
++    p->dovi_linear_col[6] =  0.06985f; p->dovi_linear_col[7] = -0.19227f; p->dovi_linear_col[8] =  1.12486f;
++}
++
++static void update_dovi_matrices_from_params(struct vo *vo, const struct mp_image_params *par)
++{
++    struct priv *p = vo->priv;
++    if (!par || !par->repr.dovi) {
++        return;
++    }
++    const struct pl_dovi_metadata *d = par->repr.dovi;
++    p->dovi_offset[0] = d->nonlinear_offset[0];
++    p->dovi_offset[1] = d->nonlinear_offset[1];
++    p->dovi_offset[2] = d->nonlinear_offset[2];
++    for (int col = 0; col < 3; col++) {
++        for (int row = 0; row < 3; row++) {
++            p->dovi_nonlinear_col[col * 3 + row] = d->nonlinear.m[row][col];
++            p->dovi_linear_col[col * 3 + row] = d->linear.m[row][col];
++        }
++    }
++    if (!p->has_rpu_logged) {
++        p->has_rpu_logged = true;
++        MP_INFO(vo, "gpu-legacy loaded per-frame RPU matrices (offset=%.3f,%.3f,%.3f)\n",
++                p->dovi_offset[0], p->dovi_offset[1], p->dovi_offset[2]);
++    }
++}
 +
 +static JNIEnv *attach_jni(JavaVM *jvm, bool *attached)
 +{
@@ -380,6 +435,9 @@ index 0000000..2d134e2
 +    p->video_u_tex = glGetUniformLocation(p->video_prog, "uTex");
 +    p->video_u_mtx = glGetUniformLocation(p->video_prog, "uTexMatrix");
 +    p->video_u_mode = glGetUniformLocation(p->video_prog, "uColorMode");
++    p->video_u_dovi_offset = glGetUniformLocation(p->video_prog, "uDoviOffset");
++    p->video_u_dovi_nonlinear = glGetUniformLocation(p->video_prog, "uDoviNonlinear");
++    p->video_u_dovi_linear = glGetUniformLocation(p->video_prog, "uDoviLinear");
 +
 +    p->osd_a_pos = glGetAttribLocation(p->osd_prog, "aPos");
 +    p->osd_a_tex = glGetAttribLocation(p->osd_prog, "aTex");
@@ -499,12 +557,11 @@ index 0000000..2d134e2
 +    if (!par)
 +        return 0;
 +    if (par->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) {
-+        // DV Profile 8/7 carry HDR10 PQ base layer (primaries_orig BT.2020 + transfer_orig PQ)
 +        if (par->transfer_orig == PL_COLOR_TRC_PQ &&
 +            par->sys_orig != PL_COLOR_SYSTEM_DOLBYVISION) {
 +            return 1;
 +        }
-+        return 3; // DV Profile 5 IPT-PQ
++        return 3; // DV Profile 5 IPTPQc2
 +    }
 +    if (par->color.transfer == PL_COLOR_TRC_PQ)
 +        return 1;
@@ -696,6 +753,12 @@ index 0000000..2d134e2
 +        glUniform1i(p->video_u_tex, 0);
 +        glUniformMatrix4fv(p->video_u_mtx, 1, GL_FALSE, tex_mtx);
 +        glUniform1i(p->video_u_mode, p->color_mode);
++        if (p->video_u_dovi_offset >= 0)
++            glUniform3fv(p->video_u_dovi_offset, 1, p->dovi_offset);
++        if (p->video_u_dovi_nonlinear >= 0)
++            glUniformMatrix3fv(p->video_u_dovi_nonlinear, 1, GL_FALSE, p->dovi_nonlinear_col);
++        if (p->video_u_dovi_linear >= 0)
++            glUniformMatrix3fv(p->video_u_dovi_linear, 1, GL_FALSE, p->dovi_linear_col);
 +
 +        glEnableVertexAttribArray(p->video_a_pos);
 +        glEnableVertexAttribArray(p->video_a_tex);
@@ -800,6 +863,7 @@ index 0000000..2d134e2
 +    p->egl_display = EGL_NO_DISPLAY;
 +    p->egl_context = EGL_NO_CONTEXT;
 +    p->egl_surface = EGL_NO_SURFACE;
++    set_default_dovi_matrices(p);
 +
 +    if (!vo_android_init(vo))
 +        goto fail;
@@ -840,6 +904,8 @@ index 0000000..2d134e2
 +        p->par_w = frame->current->params.p_w;
 +        p->par_h = frame->current->params.p_h;
 +        p->color_mode = detect_color_mode(&frame->current->params);
++        if (p->color_mode == 3)
++            update_dovi_matrices_from_params(vo, &frame->current->params);
 +        if (!frame->redraw && !frame->repeat)
 +            mpi = mp_image_new_ref(frame->current);
 +    }
@@ -903,6 +969,8 @@ index 0000000..2d134e2
 +        p->par_w = params->p_w;
 +        p->par_h = params->p_h;
 +        p->color_mode = detect_color_mode(params);
++        if (p->color_mode == 3)
++            update_dovi_matrices_from_params(vo, params);
 +        MP_INFO(vo, "gpu-legacy reconfig %dx%d color_mode=%d (sys=%d trc=%d)\n",
 +                params->w, params->h, p->color_mode,
 +                params->repr.sys, params->color.transfer);
