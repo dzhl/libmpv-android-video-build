@@ -64,6 +64,9 @@ HEREDOC
 # libplacebo
 [ ! -d libplacebo ] && git clone --depth 1 --branch v$v_libplacebo --recursive https://code.videolan.org/videolan/libplacebo.git libplacebo
 
+# vulkan-headers (header-only Vulkan 1.4.309+ definitions required by mpv v0.42.0; runtime still dlopens libvulkan.so)
+[ ! -d vulkan-headers ] && git clone --depth 1 --branch v$v_vulkan_headers https://github.com/KhronosGroup/Vulkan-Headers.git vulkan-headers
+
 # libbluray
 [ ! -d libbluray ] && git clone --depth 1 --branch $v_libbluray --recursive https://code.videolan.org/videolan/libbluray.git libbluray
 

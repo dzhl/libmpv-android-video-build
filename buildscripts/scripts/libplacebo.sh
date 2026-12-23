@@ -16,15 +16,17 @@ fi
 
 unset CC CXX
 
-# 生成 header-only 的 vulkan.pc（Libs 为空，严禁强链接 libvulkan.so），
+# 安装 Khronos Vulkan-Headers (>= 1.4.309) 头文件并生成 header-only 的 vulkan.pc（Libs 为空，严禁强链接 libvulkan.so），
 # 配合 -Dvk-proc-addr=disabled 与 mpv 运行时 dlopen("libvulkan.so") 动态加载，
 # 实现 Android 7.1~15 全版本零链接冲突 + Android 10+ 真 HDR10 Vulkan 渲染。
-mkdir -p "$prefix_dir"/lib/pkgconfig
-cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<"END"
+mkdir -p "$prefix_dir"/include "$prefix_dir"/lib/pkgconfig
+cp -r ../vulkan-headers/include/vulkan "$prefix_dir"/include/
+cp -r ../vulkan-headers/include/vk_video "$prefix_dir"/include/
+cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<END
 Name: Vulkan
-Description: Android NDK Vulkan headers (dynamic dlopen loader)
-Version: 1.3.290
-Cflags:
+Description: Khronos Vulkan headers (dynamic dlopen loader)
+Version: ${v_vulkan_headers}
+Cflags: -I${prefix_dir}/include
 Libs:
 END
 

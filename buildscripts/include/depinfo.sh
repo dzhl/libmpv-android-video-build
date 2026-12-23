@@ -19,6 +19,7 @@ v_libogg=1.3.5
 v_libvorbis=1.3.7
 v_libvpx=1.13
 v_libplacebo=7.387.0
+v_vulkan_headers=1.4.309
 v_libbluray=1.3.4
 v_libiconv=1.17
 
