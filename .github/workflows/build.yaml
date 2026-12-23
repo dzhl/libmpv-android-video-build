@@ -50,9 +50,20 @@ jobs:
       - name: Bundle (full - ${{ matrix.abi }})
         working-directory: ./buildscripts
         run: |
+          set -o pipefail
           sudo chmod +x bundle_full.sh
           find . -name "*.sh" -exec sudo chmod +x {} \;
-          ./bundle_full.sh "${{ matrix.arch }}" "${{ matrix.abi }}"
+          ./bundle_full.sh "${{ matrix.arch }}" "${{ matrix.abi }}" 2>&1 | tee build.log
+      - name: Report build failure tail as annotation
+        if: failure()
+        working-directory: ./buildscripts
+        run: |
+          if [ -f build.log ]; then
+            (grep -n -E "(error:|fatal error:|FAILED:|undefined reference|ERROR:)" build.log | tail -n 25; echo "---TAIL---"; tail -n 20 build.log) \
+              | sed -e "s#$GITHUB_WORKSPACE/##g" -e 's/%/%25/g' | cut -c1-240 \
+              | awk 'BEGIN{ORS="%0A"; printf "::error title=build.log errors::"} {print}'
+            echo
+          fi
       - name: Upload ABI Artifact
         uses: actions/upload-artifact@v4
         with:
