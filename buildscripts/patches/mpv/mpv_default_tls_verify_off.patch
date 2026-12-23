@@ -1,0 +1,17 @@
+diff --git a/stream/network.c b/stream/network.c
+--- a/stream/network.c
++++ b/stream/network.c
+@@ -51,9 +51,10 @@ const struct m_sub_options mp_network_conf = {
+     .size = sizeof(struct mp_network_opts),
+     .defaults = &(const struct mp_network_opts){
+         .useragent = "libmpv",
+         .timeout = 60,
+-#if HAVE_LIBCURL || LIBAVFORMAT_VERSION_MAJOR >= 63
+-        .tls_verify = true,
+-#endif
++        // Keep the pre-0.42 default (no verification): Android links static
++        // OpenSSL without a bundled system CA store path, so verifying by
++        // default breaks HTTPS playback unless tls-ca-file is explicitly set.
++        .tls_verify = false,
+     },
+ };

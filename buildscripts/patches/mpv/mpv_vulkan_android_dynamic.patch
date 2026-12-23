@@ -2,7 +2,7 @@ diff --git a/video/filter/vf_gpu_vulkan.c b/video/filter/vf_gpu_vulkan.c
 index 103c416..e7bb27a 100644
 --- a/video/filter/vf_gpu_vulkan.c
 +++ b/video/filter/vf_gpu_vulkan.c
-@@ -69,6 +69,11 @@ static struct offscreen_ctx *vk_offscreen_ctx_create(struct mpv_global *global,
+@@ -66,5 +66,10 @@ static struct offscreen_ctx *vk_offscreen_ctx_create(struct mpv_global *global,
          goto error;
  
      struct pl_vk_inst_params pl_vk_params = {0};
@@ -11,9 +11,8 @@ index 103c416..e7bb27a 100644
 +    if (!pl_vk_params.get_proc_addr)
 +        goto error;
 +#endif
-     struct ra_ctx_opts *ctx_opts = mp_get_config_group(NULL, global, &ra_ctx_conf);
+     struct ra_ctx_opts *ctx_opts = mp_get_config_group(ctx, global, &ra_ctx_conf);
      pl_vk_params.debug = ctx_opts->debug;
-     talloc_free(ctx_opts);
 diff --git a/video/out/hwdec/hwdec_vulkan.c b/video/out/hwdec/hwdec_vulkan.c
 index c03d39f..be6d69c 100644
 --- a/video/out/hwdec/hwdec_vulkan.c
@@ -59,7 +58,7 @@ index 7c196eb..54904a0 100644
  
  struct vulkan_opts {
      char *device; // force a specific GPU
-@@ -43,18 +44,41 @@ static inline OPT_STRING_VALIDATE_FUNC(vk_validate_dev)
+@@ -44,22 +45,45 @@ static inline OPT_STRING_VALIDATE_FUNC(vk_validate_dev)
  
      // Create a dummy instance to validate/list the devices
      mppl_log_set_probing(pllog, true);
@@ -74,8 +73,10 @@ index 7c196eb..54904a0 100644
      pl_vk_inst inst = pl_vk_inst_create(pllog, pl_vk_inst_params());
 +#endif
      mppl_log_set_probing(pllog, false);
-     if (!inst)
+     if (!inst) {
+         mp_info(log, "Failed to create Vulkan instance\n");
          goto done;
+     }
  
      uint32_t num = 0;
 +#ifdef __ANDROID__
@@ -89,8 +90,10 @@ index 7c196eb..54904a0 100644
 +#else
      VkResult res = vkEnumeratePhysicalDevices(inst->instance, &num, NULL);
 +#endif
-     if (res != VK_SUCCESS)
+     if (res != VK_SUCCESS) {
+         mp_info(log, "Failed to enumerate Vulkan devices\n");
          goto done;
+     }
  
      VkPhysicalDevice *devices = talloc_array(ta_ctx, VkPhysicalDevice, num);
 +#ifdef __ANDROID__
@@ -186,21 +189,6 @@ index d01fc3b..3f0e4cf 100644
          .extensions = exts,
          .num_extensions = MP_ARRAY_SIZE(exts),
      });
-@@ -34,7 +64,14 @@ void mpvk_uninit(struct mpvk_ctx *vk)
- {
-     if (vk->surface) {
-         mp_assert(vk->vkinst);
-+#ifdef __ANDROID__
-+        PFN_vkDestroySurfaceKHR destroy_surface =
-+            (PFN_vkDestroySurfaceKHR)vk->vkinst->get_proc_addr(vk->vkinst->instance, "vkDestroySurfaceKHR");
-+        if (destroy_surface)
-+            destroy_surface(vk->vkinst->instance, vk->surface, NULL);
-+#else
-         vkDestroySurfaceKHR(vk->vkinst->instance, vk->surface, NULL);
-+#endif
-         vk->surface = VK_NULL_HANDLE;
-     }
- 
 diff --git a/video/out/vulkan/utils.h b/video/out/vulkan/utils.h
 index a98e147..d932551 100644
 --- a/video/out/vulkan/utils.h

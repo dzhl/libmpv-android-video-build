@@ -22,7 +22,7 @@ index 83ed965..96f285e 100644
  #include "hevc/parse.h"
  #include "hevc/sei.h"
  #include "hwconfig.h"
-@@ -60,8 +66,578 @@ typedef struct MediaCodecH264DecContext {
+@@ -60,8 +66,578 @@ typedef struct MediaCodecContext {
      int use_ndk_codec;
      // Ref. MediaFormat KEY_OPERATING_RATE
      int operating_rate;
@@ -49,7 +49,7 @@ index 83ed965..96f285e 100644
 +    int dovi_has_rpu;
 +#endif
 +#endif
- } MediaCodecH264DecContext;
+ } MediaCodecContext;
  
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
 +static int mediacodec_t35_prefix_matches(const char *list, uint32_t prefix24)
@@ -123,7 +123,7 @@ index 83ed965..96f285e 100644
 + *   2 = mixed kept + dropped SEI (rebuild NAL keeping valid SEIs)
 + */
 +static int mediacodec_hevc_check_sei_nal(AVCodecContext *avctx,
-+                                         MediaCodecH264DecContext *s,
++                                         MediaCodecContext *s,
 +                                         const uint8_t *rbsp, int rbsp_size,
 +                                         uint8_t *out_valid_rbsp, int *out_valid_size,
 +                                         int record_events, int *dropped_invalid_hdr10plus)
@@ -267,7 +267,7 @@ index 83ed965..96f285e 100644
 +}
 +
 +static void mediacodec_filter_invalid_hdr10plus_sei(AVCodecContext *avctx,
-+                                                    MediaCodecH264DecContext *s,
++                                                    MediaCodecContext *s,
 +                                                    AVPacket *pkt)
 +{
 +    int ret;
@@ -388,7 +388,7 @@ index 83ed965..96f285e 100644
 +}
 +
 +static void mediacodec_strip_hevc_dovi_rpu(AVCodecContext *avctx,
-+                                           MediaCodecH264DecContext *s,
++                                           MediaCodecContext *s,
 +                                           AVPacket *pkt)
 +{
 +    int ret;
@@ -460,7 +460,7 @@ index 83ed965..96f285e 100644
 +}
 +
 +#if CONFIG_DOVI_RPUDEC
-+static void mediacodec_dovi_clear_queue(MediaCodecH264DecContext *s)
++static void mediacodec_dovi_clear_queue(MediaCodecContext *s)
 +{
 +    for (int i = 0; i < MEDIACODEC_DOVI_QUEUE_SIZE; i++) {
 +        s->dovi_queue[i].pts = AV_NOPTS_VALUE;
@@ -483,7 +483,7 @@ index 83ed965..96f285e 100644
 +}
 +
 +static void mediacodec_dovi_parse_pkt(AVCodecContext *avctx,
-+                                      MediaCodecH264DecContext *s,
++                                      MediaCodecContext *s,
 +                                      const AVPacket *pkt)
 +{
 +    size_t sd_size = 0;
@@ -550,7 +550,7 @@ index 83ed965..96f285e 100644
 +    }
 +}
 +
-+static void mediacodec_dovi_attach_frame(MediaCodecH264DecContext *s, AVFrame *frame)
++static void mediacodec_dovi_attach_frame(MediaCodecContext *s, AVFrame *frame)
 +{
 +    int best = -1;
 +    int64_t best_diff = INT64_MAX;
@@ -600,7 +600,7 @@ index 83ed965..96f285e 100644
 +
  static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  {
-     MediaCodecH264DecContext *s = avctx->priv_data;
+     MediaCodecContext *s = avctx->priv_data;
 @@ -71,6 +647,14 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  
      av_packet_unref(&s->buffered_pkt);

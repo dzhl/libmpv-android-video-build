@@ -13,12 +13,12 @@ v_freetype=2-13-0
 v_openssl=3.3.1
 v_dav1d=1.5.1
 v_libxml2=2.10.3
-v_ffmpeg=8.1.4
-v_mpv=v0.41.0
+v_ffmpeg=9.1
+v_mpv=v0.42.0
 v_libogg=1.3.5
 v_libvorbis=1.3.7
 v_libvpx=1.13
-v_libplacebo=7.360.1
+v_libplacebo=7.387.0
 v_libbluray=1.3.4
 v_libiconv=1.17
 

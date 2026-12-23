@@ -44,9 +44,10 @@ index 2d95eb8..8558a48 100644
  static void update_render_options(struct vo *vo);
  static void update_lut(struct priv *p, struct user_lut *lut);
  
-@@ -753,6 +779,33 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex, const struct pl_source_frame *src
-     // Update chroma location, must be done after initializing planes
-     pl_frame_set_chroma_location(frame, par.chroma_location);
+@@ -1112,7 +1112,34 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex, const struct pl_source_frame *src
+                     "rendering base layer only.\n");
+         }
+     }
  
 +    if (fp->hwdec && mpi->imgfmt == IMGFMT_MEDIACODEC &&
 +        par.imgfmt == IMGFMT_RGB0 &&
