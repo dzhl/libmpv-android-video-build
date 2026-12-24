@@ -28,6 +28,8 @@ sed -i 's/\bpthread\b//g; s/-lpthread//g' CMakeLists.txt source/CMakeLists.txt u
 mkdir -p $build
 cd $build
 
+# Let NDK CMake toolchain manage linker flags cleanly and inform FindThreads that Bionic provides pthreads in libc
+env -u LDFLAGS -u CC -u CXX -u AR -u RANLIB -u AS \
 cmake .. \
 	-DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$v_ndk/build/cmake/android.toolchain.cmake" \
 	-DANDROID_ABI="$abi" \
@@ -35,7 +37,11 @@ cmake .. \
 	-DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_INSTALL_PREFIX="$prefix_dir" \
 	-DBUILD_SHARED_LIBS=OFF \
-	-DCOMPILE_10BIT=ON
+	-DCOMPILE_10BIT=ON \
+	-DCMAKE_THREAD_LIBS_INIT="" \
+	-DCMAKE_HAVE_THREADS_LIBRARY=1 \
+	-DCMAKE_USE_PTHREADS_INIT=1 \
+	-DTHREADS_PREFER_PTHREAD_FLAG=OFF
 
 cmake --build . --target uavs3d -j$cores
 cmake --install . --component Unspecified 2>/dev/null || {
