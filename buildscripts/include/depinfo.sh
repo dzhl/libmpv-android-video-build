@@ -28,11 +28,13 @@ v_libiconv=1.17
 
 dep_openssl=()
 dep_dav1d=()
+dep_davs2=()
+dep_uavs3d=()
 dep_libvorbis=(libogg)
 if [ -n "${ENCODERS_GPL+x}" ]; then
-	dep_ffmpeg=(openssl dav1d libxml2 libvorbis libvpx libx264 libiconv)
+	dep_ffmpeg=(openssl dav1d davs2 uavs3d libxml2 libvorbis libvpx libx264 libiconv)
 else
-	dep_ffmpeg=(openssl dav1d libxml2 libiconv)
+	dep_ffmpeg=(openssl dav1d davs2 uavs3d libxml2 libiconv)
 fi
 dep_freetype2=()
 dep_fribidi=()

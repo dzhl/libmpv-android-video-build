@@ -28,7 +28,7 @@ cpuflags=
 	--arch=${ndk_triple%%-*} --cpu=$cpu --pkg-config=pkg-config \
 	--extra-cflags="-I$prefix_dir/include $cpuflags" --extra-ldflags="-L$prefix_dir/lib" \
 	\
-	--disable-gpl \
+	--enable-gpl \
 	--disable-nonfree \
 	--enable-version3 \
 	--enable-static \
@@ -72,6 +72,8 @@ cpuflags=
 	--enable-openssl \
 	\
 	--enable-libdav1d \
+	--enable-libdavs2 \
+	--enable-libuavs3d \
 	\
 	--enable-libxml2 \
 	\
