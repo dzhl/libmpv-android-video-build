@@ -1,0 +1,1450 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -1448,6 +1448,9 @@ features += {'android-media-ndk': android_media_ndk.allowed()}
+ if features['android-media-ndk']
+     # header only, library is dynamically loaded
+     sources += files('video/out/hwdec/hwdec_aimagereader.c')
++    if features['vulkan']
++        sources += files('video/out/hwdec/hwdec_aimagereader_vk.c')
++    endif
+ endif
+ 
+ d3d_hwaccel = get_option('d3d-hwaccel').require(
+diff --git a/video/out/gpu/hwdec.c b/video/out/gpu/hwdec.c
+--- a/video/out/gpu/hwdec.c
++++ b/video/out/gpu/hwdec.c
+@@ -36,6 +36,7 @@ extern const struct ra_hwdec_driver ra_hwdec_cuda;
+ extern const struct ra_hwdec_driver ra_hwdec_drmprime;
+ extern const struct ra_hwdec_driver ra_hwdec_drmprime_overlay;
+ extern const struct ra_hwdec_driver ra_hwdec_aimagereader;
++extern const struct ra_hwdec_driver ra_hwdec_aimagereader_vk;
+ extern const struct ra_hwdec_driver ra_hwdec_vulkan;
+ 
+ const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
+@@ -75,6 +76,9 @@ const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
+ #endif
+ #if HAVE_ANDROID_MEDIA_NDK
+     &ra_hwdec_aimagereader,
++#if HAVE_VULKAN
++    &ra_hwdec_aimagereader_vk,
++#endif
+ #endif
+ #if HAVE_VULKAN
+     &ra_hwdec_vulkan,
+diff --git a/video/out/hwdec/hwdec_aimagereader_vk.c b/video/out/hwdec/hwdec_aimagereader_vk.c
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/video/out/hwdec/hwdec_aimagereader_vk.c
+@@ -0,0 +1,1410 @@
++/*
++ * Android MediaCodec -> AImageReader -> AHardwareBuffer -> Vulkan zero-copy
++ * hwdec interop for mpv vo=gpu-next (libplacebo Vulkan backend).
++ *
++ * All libmediandk / libandroid / Vulkan AHB & YCbCr entry points are resolved
++ * dynamically at runtime so libmpv.so never adds DT_NEEDED dependencies on
++ * libvulkan.so or API 29+ symbols.
++ */
++
++#include <assert.h>
++#include <dlfcn.h>
++#include <stdint.h>
++#include <string.h>
++
++#include <android/hardware_buffer.h>
++#include <android/native_window_jni.h>
++#include <media/NdkImageReader.h>
++
++#include <vulkan/vulkan.h>
++#include <vulkan/vulkan_android.h>
++
++#include <libavcodec/mediacodec.h>
++#include <libavutil/hwcontext.h>
++#include <libavutil/hwcontext_mediacodec.h>
++
++#include <libplacebo/vulkan.h>
++
++#include "misc/jni.h"
++#include "osdep/threads.h"
++#include "osdep/timer.h"
++#include "video/out/gpu/hwdec.h"
++#include "video/out/placebo/ra_pl.h"
++#include "video/out/vulkan/context.h"
++
++#ifndef AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
++#define AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE (1ULL << 8)
++#endif
++
++/*
++ * Precompiled SPIR-V 1.0 fullscreen triangle vertex shader:
++ *   #version 450
++ *   layout(location = 0) out vec2 vUV;
++ *   void main() {
++ *       vec2 pos = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
++ *       vUV = pos;
++ *       gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
++ *   }
++ */
++static const uint32_t ahb_blit_vert_spv[] = {
++    0x07230203u, 0x00010000u, 0x00000000u, 0x00000021u, 0x00000000u, 0x00020011u,
++    0x00000001u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0008000fu, 0x00000000u,
++    0x00000013u, 0x6e69616du, 0x00000000u, 0x00000006u, 0x00000009u, 0x0000000cu,
++    0x00040047u, 0x00000006u, 0x0000000bu, 0x00000000u, 0x00040047u, 0x00000009u,
++    0x0000001eu, 0x00000000u, 0x00040047u, 0x0000000cu, 0x0000000bu, 0x0000002au,
++    0x00020013u, 0x00000001u, 0x00030021u, 0x00000002u, 0x00000001u, 0x00030016u,
++    0x00000003u, 0x00000020u, 0x00040017u, 0x00000004u, 0x00000003u, 0x00000004u,
++    0x00040020u, 0x00000005u, 0x00000003u, 0x00000004u, 0x0004003bu, 0x00000005u,
++    0x00000006u, 0x00000003u, 0x00040017u, 0x00000007u, 0x00000003u, 0x00000002u,
++    0x00040020u, 0x00000008u, 0x00000003u, 0x00000007u, 0x0004003bu, 0x00000008u,
++    0x00000009u, 0x00000003u, 0x00040015u, 0x0000000au, 0x00000020u, 0x00000001u,
++    0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu,
++    0x0000000cu, 0x00000001u, 0x0004002bu, 0x0000000au, 0x0000000du, 0x00000001u,
++    0x0004002bu, 0x0000000au, 0x0000000eu, 0x00000002u, 0x0004002bu, 0x00000003u,
++    0x0000000fu, 0x40000000u, 0x0004002bu, 0x00000003u, 0x00000010u, 0x3f800000u,
++    0x0005002cu, 0x00000007u, 0x00000011u, 0x00000010u, 0x00000010u, 0x0004002bu,
++    0x00000003u, 0x00000012u, 0x00000000u, 0x00050036u, 0x00000001u, 0x00000013u,
++    0x00000000u, 0x00000002u, 0x000200f8u, 0x00000014u, 0x0004003du, 0x0000000au,
++    0x00000015u, 0x0000000cu, 0x000500c4u, 0x0000000au, 0x00000016u, 0x00000015u,
++    0x0000000du, 0x000500c7u, 0x0000000au, 0x00000017u, 0x00000016u, 0x0000000eu,
++    0x000500c7u, 0x0000000au, 0x00000018u, 0x00000015u, 0x0000000eu, 0x0004006fu,
++    0x00000003u, 0x00000019u, 0x00000017u, 0x0004006fu, 0x00000003u, 0x0000001au,
++    0x00000018u, 0x00050050u, 0x00000007u, 0x0000001bu, 0x00000019u, 0x0000001au,
++    0x0003003eu, 0x00000009u, 0x0000001bu, 0x0005008eu, 0x00000007u, 0x0000001cu,
++    0x0000001bu, 0x0000000fu, 0x00050083u, 0x00000007u, 0x0000001du, 0x0000001cu,
++    0x00000011u, 0x00050051u, 0x00000003u, 0x0000001eu, 0x0000001du, 0x00000000u,
++    0x00050051u, 0x00000003u, 0x0000001fu, 0x0000001du, 0x00000001u, 0x00070050u,
++    0x00000004u, 0x00000020u, 0x0000001eu, 0x0000001fu, 0x00000012u, 0x00000010u,
++    0x0003003eu, 0x00000006u, 0x00000020u, 0x000100fdu, 0x00010038u,
++};
++
++/*
++ * Precompiled SPIR-V 1.0 combinedImageSampler fragment shader:
++ *   #version 450
++ *   layout(set = 0, binding = 0) uniform sampler2D uTex;
++ *   layout(location = 0) in vec2 vUV;
++ *   layout(location = 0) out vec4 outColor;
++ *   void main() {
++ *       outColor = texture(uTex, vUV);
++ *   }
++ */
++static const uint32_t ahb_blit_frag_spv[] = {
++    0x07230203u, 0x00010000u, 0x00000000u, 0x00000013u, 0x00000000u, 0x00020011u,
++    0x00000001u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0007000fu, 0x00000004u,
++    0x0000000eu, 0x6e69616du, 0x00000000u, 0x00000006u, 0x00000009u, 0x00030010u,
++    0x0000000eu, 0x00000007u, 0x00040047u, 0x00000006u, 0x0000001eu, 0x00000000u,
++    0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x0000000du,
++    0x00000022u, 0x00000000u, 0x00040047u, 0x0000000du, 0x00000021u, 0x00000000u,
++    0x00020013u, 0x00000001u, 0x00030021u, 0x00000002u, 0x00000001u, 0x00030016u,
++    0x00000003u, 0x00000020u, 0x00040017u, 0x00000004u, 0x00000003u, 0x00000004u,
++    0x00040020u, 0x00000005u, 0x00000003u, 0x00000004u, 0x0004003bu, 0x00000005u,
++    0x00000006u, 0x00000003u, 0x00040017u, 0x00000007u, 0x00000003u, 0x00000002u,
++    0x00040020u, 0x00000008u, 0x00000001u, 0x00000007u, 0x0004003bu, 0x00000008u,
++    0x00000009u, 0x00000001u, 0x00090019u, 0x0000000au, 0x00000003u, 0x00000001u,
++    0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x0003001bu,
++    0x0000000bu, 0x0000000au, 0x00040020u, 0x0000000cu, 0x00000000u, 0x0000000bu,
++    0x0004003bu, 0x0000000cu, 0x0000000du, 0x00000000u, 0x00050036u, 0x00000001u,
++    0x0000000eu, 0x00000000u, 0x00000002u, 0x000200f8u, 0x0000000fu, 0x0004003du,
++    0x0000000bu, 0x00000010u, 0x0000000du, 0x0004003du, 0x00000007u, 0x00000011u,
++    0x00000009u, 0x00050057u, 0x00000004u, 0x00000012u, 0x00000010u, 0x00000011u,
++    0x0003003eu, 0x00000006u, 0x00000012u, 0x000100fdu, 0x00010038u,
++};
++
++struct vk_funcs {
++    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
++    PFN_vkGetDeviceQueue GetDeviceQueue;
++    PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetAndroidHardwareBufferPropertiesANDROID;
++    PFN_vkCreateSamplerYcbcrConversion CreateSamplerYcbcrConversion;
++    PFN_vkDestroySamplerYcbcrConversion DestroySamplerYcbcrConversion;
++    PFN_vkCreateImage CreateImage;
++    PFN_vkDestroyImage DestroyImage;
++    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
++    PFN_vkAllocateMemory AllocateMemory;
++    PFN_vkFreeMemory FreeMemory;
++    PFN_vkBindImageMemory BindImageMemory;
++    PFN_vkCreateImageView CreateImageView;
++    PFN_vkDestroyImageView DestroyImageView;
++    PFN_vkCreateSampler CreateSampler;
++    PFN_vkDestroySampler DestroySampler;
++    PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
++    PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout;
++    PFN_vkCreateDescriptorPool CreateDescriptorPool;
++    PFN_vkDestroyDescriptorPool DestroyDescriptorPool;
++    PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
++    PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
++    PFN_vkCreatePipelineLayout CreatePipelineLayout;
++    PFN_vkDestroyPipelineLayout DestroyPipelineLayout;
++    PFN_vkCreateRenderPass CreateRenderPass;
++    PFN_vkDestroyRenderPass DestroyRenderPass;
++    PFN_vkCreateFramebuffer CreateFramebuffer;
++    PFN_vkDestroyFramebuffer DestroyFramebuffer;
++    PFN_vkCreateShaderModule CreateShaderModule;
++    PFN_vkDestroyShaderModule DestroyShaderModule;
++    PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
++    PFN_vkDestroyPipeline DestroyPipeline;
++    PFN_vkCreateCommandPool CreateCommandPool;
++    PFN_vkDestroyCommandPool DestroyCommandPool;
++    PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
++    PFN_vkBeginCommandBuffer BeginCommandBuffer;
++    PFN_vkEndCommandBuffer EndCommandBuffer;
++    PFN_vkResetCommandBuffer ResetCommandBuffer;
++    PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
++    PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
++    PFN_vkCmdBindPipeline CmdBindPipeline;
++    PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
++    PFN_vkCmdSetViewport CmdSetViewport;
++    PFN_vkCmdSetScissor CmdSetScissor;
++    PFN_vkCmdDraw CmdDraw;
++    PFN_vkCmdEndRenderPass CmdEndRenderPass;
++    PFN_vkCreateFence CreateFence;
++    PFN_vkDestroyFence DestroyFence;
++    PFN_vkWaitForFences WaitForFences;
++    PFN_vkResetFences ResetFences;
++    PFN_vkCreateSemaphore CreateSemaphore;
++    PFN_vkDestroySemaphore DestroySemaphore;
++    PFN_vkQueueSubmit QueueSubmit;
++};
++
++struct priv_owner {
++    struct mp_hwdec_ctx hwctx;
++    pl_gpu gpu;
++    pl_vulkan vk;
++    struct vk_funcs fn;
++
++    AImageReader *reader;
++    jobject surface;
++    void *lib_mediandk;
++    void *lib_android;
++
++    media_status_t (*AImageReader_newWithUsage)(
++        int32_t, int32_t, int32_t, uint64_t, int32_t, AImageReader **);
++    media_status_t (*AImageReader_getWindow)(AImageReader *, ANativeWindow **);
++    media_status_t (*AImageReader_setImageListener)(
++        AImageReader *, AImageReader_ImageListener *);
++    media_status_t (*AImageReader_acquireLatestImage)(AImageReader *, AImage **);
++    void (*AImageReader_delete)(AImageReader *);
++    media_status_t (*AImage_getHardwareBuffer)(const AImage *, AHardwareBuffer **);
++    void (*AImage_delete)(AImage *);
++    void (*AHardwareBuffer_describe)(const AHardwareBuffer *, AHardwareBuffer_Desc *);
++    jobject (*ANativeWindow_toSurface)(JNIEnv *, ANativeWindow *);
++};
++
++struct priv {
++    struct mp_log *log;
++
++    mp_mutex lock;
++    mp_cond cond;
++    bool image_available;
++
++    VkQueue queue;
++    uint32_t queue_family;
++
++    VkCommandPool cmd_pool;
++    VkCommandBuffer cmd_buf;
++    VkFence fence;
++    VkSemaphore sem_wait;
++    VkSemaphore sem_done;
++
++    VkShaderModule vert_mod;
++    VkShaderModule frag_mod;
++    VkRenderPass render_pass;
++
++    /* Destination libplacebo-wrapped image */
++    VkFormat dst_vk_fmt;
++    int dst_w;
++    int dst_h;
++    VkImage dst_image;
++    VkDeviceMemory dst_mem;
++    VkImageView dst_view;
++    VkFramebuffer dst_fb;
++    pl_tex dst_pl_tex;
++    bool dst_released_to_pl;
++    VkImageLayout dst_layout;
++
++    /* Cached immutable-sampler pipeline keyed by AHB format & colorspace */
++    bool pipe_ready;
++    VkFormat cached_src_fmt;
++    uint64_t cached_ext_fmt;
++    VkSamplerYcbcrModelConversion cached_model;
++    VkSamplerYcbcrRange cached_range;
++    VkSamplerYcbcrConversion ycbcr_conv;
++    VkSampler sampler;
++    VkDescriptorSetLayout ds_layout;
++    VkDescriptorPool ds_pool;
++    VkDescriptorSet ds;
++    VkPipelineLayout pipe_layout;
++    VkPipeline pipeline;
++};
++
++static bool has_vk_ext(pl_vulkan vk, const char *ext)
++{
++    for (int i = 0; i < vk->num_extensions; i++) {
++        if (strcmp(vk->extensions[i], ext) == 0)
++            return true;
++    }
++    return false;
++}
++
++static bool load_vk_funcs(pl_vulkan vk, struct vk_funcs *fn)
++{
++    PFN_vkGetDeviceProcAddr get_dev_proc =
++        (PFN_vkGetDeviceProcAddr)vk->get_proc_addr(vk->instance, "vkGetDeviceProcAddr");
++    if (!get_dev_proc)
++        return false;
++
++#define LOAD_INST(name)                                                       \
++    do {                                                                      \
++        fn->name = (PFN_vk##name)vk->get_proc_addr(vk->instance, "vk" #name); \
++        if (!fn->name)                                                        \
++            return false;                                                     \
++    } while (0)
++
++#define LOAD_DEV(name)                                                        \
++    do {                                                                      \
++        fn->name = (PFN_vk##name)get_dev_proc(vk->device, "vk" #name);        \
++        if (!fn->name)                                                        \
++            return false;                                                     \
++    } while (0)
++
++    LOAD_INST(GetPhysicalDeviceMemoryProperties);
++    LOAD_DEV(GetDeviceQueue);
++    LOAD_DEV(GetAndroidHardwareBufferPropertiesANDROID);
++
++    fn->CreateSamplerYcbcrConversion =
++        (PFN_vkCreateSamplerYcbcrConversion)get_dev_proc(vk->device, "vkCreateSamplerYcbcrConversion");
++    if (!fn->CreateSamplerYcbcrConversion)
++        fn->CreateSamplerYcbcrConversion =
++            (PFN_vkCreateSamplerYcbcrConversion)get_dev_proc(vk->device, "vkCreateSamplerYcbcrConversionKHR");
++
++    fn->DestroySamplerYcbcrConversion =
++        (PFN_vkDestroySamplerYcbcrConversion)get_dev_proc(vk->device, "vkDestroySamplerYcbcrConversion");
++    if (!fn->DestroySamplerYcbcrConversion)
++        fn->DestroySamplerYcbcrConversion =
++            (PFN_vkDestroySamplerYcbcrConversion)get_dev_proc(vk->device, "vkDestroySamplerYcbcrConversionKHR");
++
++    if (!fn->CreateSamplerYcbcrConversion || !fn->DestroySamplerYcbcrConversion)
++        return false;
++
++    LOAD_DEV(CreateImage);
++    LOAD_DEV(DestroyImage);
++    LOAD_DEV(GetImageMemoryRequirements);
++    LOAD_DEV(AllocateMemory);
++    LOAD_DEV(FreeMemory);
++    LOAD_DEV(BindImageMemory);
++    LOAD_DEV(CreateImageView);
++    LOAD_DEV(DestroyImageView);
++    LOAD_DEV(CreateSampler);
++    LOAD_DEV(DestroySampler);
++    LOAD_DEV(CreateDescriptorSetLayout);
++    LOAD_DEV(DestroyDescriptorSetLayout);
++    LOAD_DEV(CreateDescriptorPool);
++    LOAD_DEV(DestroyDescriptorPool);
++    LOAD_DEV(AllocateDescriptorSets);
++    LOAD_DEV(UpdateDescriptorSets);
++    LOAD_DEV(CreatePipelineLayout);
++    LOAD_DEV(DestroyPipelineLayout);
++    LOAD_DEV(CreateRenderPass);
++    LOAD_DEV(DestroyRenderPass);
++    LOAD_DEV(CreateFramebuffer);
++    LOAD_DEV(DestroyFramebuffer);
++    LOAD_DEV(CreateShaderModule);
++    LOAD_DEV(DestroyShaderModule);
++    LOAD_DEV(CreateGraphicsPipelines);
++    LOAD_DEV(DestroyPipeline);
++    LOAD_DEV(CreateCommandPool);
++    LOAD_DEV(DestroyCommandPool);
++    LOAD_DEV(AllocateCommandBuffers);
++    LOAD_DEV(BeginCommandBuffer);
++    LOAD_DEV(EndCommandBuffer);
++    LOAD_DEV(ResetCommandBuffer);
++    LOAD_DEV(CmdPipelineBarrier);
++    LOAD_DEV(CmdBeginRenderPass);
++    LOAD_DEV(CmdBindPipeline);
++    LOAD_DEV(CmdBindDescriptorSets);
++    LOAD_DEV(CmdSetViewport);
++    LOAD_DEV(CmdSetScissor);
++    LOAD_DEV(CmdDraw);
++    LOAD_DEV(CmdEndRenderPass);
++    LOAD_DEV(CreateFence);
++    LOAD_DEV(DestroyFence);
++    LOAD_DEV(WaitForFences);
++    LOAD_DEV(ResetFences);
++    LOAD_DEV(CreateSemaphore);
++    LOAD_DEV(DestroySemaphore);
++    LOAD_DEV(QueueSubmit);
++
++#undef LOAD_INST
++#undef LOAD_DEV
++    return true;
++}
++
++static uint32_t find_memory_type(const struct priv_owner *o,
++                                 uint32_t type_bits,
++                                 VkMemoryPropertyFlags required)
++{
++    VkPhysicalDeviceMemoryProperties props;
++    o->fn.GetPhysicalDeviceMemoryProperties(o->vk->phys_device, &props);
++    for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
++        if ((type_bits & (1u << i)) &&
++            (props.memoryTypes[i].propertyFlags & required) == required)
++            return i;
++    }
++    for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
++        if (type_bits & (1u << i))
++            return i;
++    }
++    return UINT32_MAX;
++}
++
++static bool load_ndk_symbols(struct priv_owner *p)
++{
++    p->lib_mediandk = dlopen("libmediandk.so", RTLD_NOW | RTLD_LOCAL);
++    p->lib_android = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++    if (!p->lib_mediandk)
++        return false;
++
++#define LOAD_SYM(field, name)                                                 \
++    do {                                                                      \
++        void *sym = dlsym(p->lib_mediandk, name);                             \
++        if (!sym && p->lib_android)                                           \
++            sym = dlsym(p->lib_android, name);                                \
++        if (!sym)                                                             \
++            return false;                                                     \
++        *(void **)&p->field = sym;                                            \
++    } while (0)
++
++    LOAD_SYM(AImageReader_newWithUsage, "AImageReader_newWithUsage");
++    LOAD_SYM(AImageReader_getWindow, "AImageReader_getWindow");
++    LOAD_SYM(AImageReader_setImageListener, "AImageReader_setImageListener");
++    LOAD_SYM(AImageReader_acquireLatestImage, "AImageReader_acquireLatestImage");
++    LOAD_SYM(AImageReader_delete, "AImageReader_delete");
++    LOAD_SYM(AImage_getHardwareBuffer, "AImage_getHardwareBuffer");
++    LOAD_SYM(AImage_delete, "AImage_delete");
++    LOAD_SYM(AHardwareBuffer_describe, "AHardwareBuffer_describe");
++    LOAD_SYM(ANativeWindow_toSurface, "ANativeWindow_toSurface");
++
++#undef LOAD_SYM
++    return true;
++}
++
++static int init(struct ra_hwdec *hw)
++{
++    struct priv_owner *p = hw->priv;
++    int msgl = hw->probing ? MSGL_V : MSGL_ERR;
++
++    struct mpvk_ctx *mpvk = ra_vk_ctx_get(hw->ra_ctx);
++    if (!mpvk) {
++        MP_MSG(hw, MSGL_V, "Not a Vulkan GPU context, skipping aimagereader-vk.\n");
++        return -1;
++    }
++
++    p->gpu = ra_pl_get(hw->ra_ctx->ra);
++    if (!p->gpu)
++        return -1;
++
++    p->vk = pl_vulkan_get(p->gpu);
++    if (!p->vk)
++        return -1;
++
++    if (!has_vk_ext(p->vk, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME)) {
++        MP_MSG(hw, msgl, "Vulkan device lacks %s.\n",
++               VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
++        return -1;
++    }
++
++    if (!load_vk_funcs(p->vk, &p->fn)) {
++        MP_MSG(hw, msgl, "Failed resolving Vulkan AHB/YCbCr device functions.\n");
++        return -1;
++    }
++
++    if (!load_ndk_symbols(p)) {
++        MP_MSG(hw, msgl, "Failed loading Android NDK AImageReader/AHB symbols (API 29+ required).\n");
++        goto fail;
++    }
++
++    JNIEnv *env = MP_JNI_GET_ENV(hw);
++    if (!env)
++        goto fail;
++
++    /* Create AImageReader backed by GPU-sampleable AHardwareBuffers */
++    media_status_t ret = p->AImageReader_newWithUsage(
++        1, 1, AIMAGE_FORMAT_PRIVATE,
++        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 3, &p->reader);
++    if (ret != AMEDIA_OK || !p->reader) {
++        MP_MSG(hw, msgl, "AImageReader_newWithUsage failed: %d\n", ret);
++        goto fail;
++    }
++
++    ANativeWindow *window = NULL;
++    ret = p->AImageReader_getWindow(p->reader, &window);
++    if (ret != AMEDIA_OK || !window) {
++        MP_MSG(hw, msgl, "AImageReader_getWindow failed: %d\n", ret);
++        goto fail;
++    }
++
++    jobject surface = p->ANativeWindow_toSurface(env, window);
++    if (!surface) {
++        MP_MSG(hw, msgl, "ANativeWindow_toSurface failed.\n");
++        goto fail;
++    }
++    p->surface = (*env)->NewGlobalRef(env, surface);
++    (*env)->DeleteLocalRef(env, surface);
++    if (!p->surface)
++        goto fail;
++
++    AVBufferRef *hw_device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_MEDIACODEC);
++    if (!hw_device_ctx)
++        goto fail;
++
++    AVHWDeviceContext *device_ctx = (AVHWDeviceContext *)hw_device_ctx->data;
++    AVMediaCodecDeviceContext *mc_ctx = device_ctx->hwctx;
++    mc_ctx->surface = p->surface;
++
++    if (av_hwdevice_ctx_init(hw_device_ctx) < 0) {
++        MP_MSG(hw, msgl, "Failed initializing FFmpeg MediaCodec hwdevice.\n");
++        av_buffer_unref(&hw_device_ctx);
++        goto fail;
++    }
++
++    p->hwctx = (struct mp_hwdec_ctx){
++        .driver_name = hw->driver->name,
++        .av_device_ref = hw_device_ctx,
++        .hw_imgfmt = IMGFMT_MEDIACODEC,
++    };
++    hwdec_devices_add(hw->devs, &p->hwctx);
++    MP_VERBOSE(hw, "Initialized Android Vulkan AHardwareBuffer zero-copy interop (aimagereader-vk).\n");
++    return 0;
++
++fail:
++    if (p->surface) {
++        JNIEnv *jenv = MP_JNI_GET_ENV(hw);
++        if (jenv)
++            (*jenv)->DeleteGlobalRef(jenv, p->surface);
++        p->surface = NULL;
++    }
++    if (p->reader) {
++        p->AImageReader_delete(p->reader);
++        p->reader = NULL;
++    }
++    if (p->lib_android) {
++        dlclose(p->lib_android);
++        p->lib_android = NULL;
++    }
++    if (p->lib_mediandk) {
++        dlclose(p->lib_mediandk);
++        p->lib_mediandk = NULL;
++    }
++    return -1;
++}
++
++static void uninit(struct ra_hwdec *hw)
++{
++    struct priv_owner *p = hw->priv;
++
++    if (p->surface) {
++        JNIEnv *env = MP_JNI_GET_ENV(hw);
++        if (env)
++            (*env)->DeleteGlobalRef(env, p->surface);
++        p->surface = NULL;
++    }
++    if (p->reader) {
++        p->AImageReader_delete(p->reader);
++        p->reader = NULL;
++    }
++
++    hwdec_devices_remove(hw->devs, &p->hwctx);
++    av_buffer_unref(&p->hwctx.av_device_ref);
++
++    if (p->lib_android) {
++        dlclose(p->lib_android);
++        p->lib_android = NULL;
++    }
++    if (p->lib_mediandk) {
++        dlclose(p->lib_mediandk);
++        p->lib_mediandk = NULL;
++    }
++}
++
++static void image_callback(void *context, AImageReader *reader)
++{
++    struct priv *p = context;
++    mp_mutex_lock(&p->lock);
++    p->image_available = true;
++    mp_cond_signal(&p->cond);
++    mp_mutex_unlock(&p->lock);
++}
++
++static void destroy_pipeline_cache(struct priv_owner *o, struct priv *p)
++{
++    VkDevice dev = o->vk->device;
++    if (p->pipeline) {
++        o->fn.DestroyPipeline(dev, p->pipeline, NULL);
++        p->pipeline = VK_NULL_HANDLE;
++    }
++    if (p->pipe_layout) {
++        o->fn.DestroyPipelineLayout(dev, p->pipe_layout, NULL);
++        p->pipe_layout = VK_NULL_HANDLE;
++    }
++    if (p->ds_pool) {
++        o->fn.DestroyDescriptorPool(dev, p->ds_pool, NULL);
++        p->ds_pool = VK_NULL_HANDLE;
++        p->ds = VK_NULL_HANDLE;
++    }
++    if (p->ds_layout) {
++        o->fn.DestroyDescriptorSetLayout(dev, p->ds_layout, NULL);
++        p->ds_layout = VK_NULL_HANDLE;
++    }
++    if (p->sampler) {
++        o->fn.DestroySampler(dev, p->sampler, NULL);
++        p->sampler = VK_NULL_HANDLE;
++    }
++    if (p->ycbcr_conv) {
++        o->fn.DestroySamplerYcbcrConversion(dev, p->ycbcr_conv, NULL);
++        p->ycbcr_conv = VK_NULL_HANDLE;
++    }
++    p->pipe_ready = false;
++}
++
++static void destroy_dst_target(struct ra_hwdec_mapper *mapper)
++{
++    struct priv_owner *o = mapper->owner->priv;
++    struct priv *p = mapper->priv;
++    VkDevice dev = o->vk->device;
++
++    if (p->dst_pl_tex && p->dst_released_to_pl) {
++        VkImageLayout dummy_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++        pl_vulkan_hold_ex(o->gpu, pl_vulkan_hold_params(
++            .tex = p->dst_pl_tex,
++            .out_layout = &dummy_layout,
++            .qf = VK_QUEUE_FAMILY_IGNORED,
++        ));
++        p->dst_released_to_pl = false;
++    }
++
++    if (mapper->tex[0]) {
++        ra_tex_free(mapper->ra, &mapper->tex[0]);
++        p->dst_pl_tex = NULL;
++    } else if (p->dst_pl_tex) {
++        pl_tex_destroy(o->gpu, &p->dst_pl_tex);
++    }
++
++    if (p->dst_fb) {
++        o->fn.DestroyFramebuffer(dev, p->dst_fb, NULL);
++        p->dst_fb = VK_NULL_HANDLE;
++    }
++    if (p->dst_view) {
++        o->fn.DestroyImageView(dev, p->dst_view, NULL);
++        p->dst_view = VK_NULL_HANDLE;
++    }
++    if (p->dst_image) {
++        o->fn.DestroyImage(dev, p->dst_image, NULL);
++        p->dst_image = VK_NULL_HANDLE;
++    }
++    if (p->dst_mem) {
++        o->fn.FreeMemory(dev, p->dst_mem, NULL);
++        p->dst_mem = VK_NULL_HANDLE;
++    }
++    p->dst_w = 0;
++    p->dst_h = 0;
++    p->dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++}
++
++static bool create_dst_target(struct ra_hwdec_mapper *mapper, int w, int h)
++{
++    struct priv_owner *o = mapper->owner->priv;
++    struct priv *p = mapper->priv;
++    VkDevice dev = o->vk->device;
++
++    destroy_dst_target(mapper);
++
++    if (w <= 0 || h <= 0)
++        return false;
++
++    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                              VK_IMAGE_USAGE_SAMPLED_BIT |
++                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++
++    VkImageCreateInfo img_ci = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = p->dst_vk_fmt,
++        .extent = { (uint32_t)w, (uint32_t)h, 1 },
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = usage,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++    };
++    if (o->fn.CreateImage(dev, &img_ci, NULL, &p->dst_image) != VK_SUCCESS)
++        goto fail;
++
++    VkMemoryRequirements mem_req;
++    o->fn.GetImageMemoryRequirements(dev, p->dst_image, &mem_req);
++    uint32_t mem_type = find_memory_type(o, mem_req.memoryTypeBits,
++                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    if (mem_type == UINT32_MAX)
++        goto fail;
++
++    VkMemoryAllocateInfo alloc_ci = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .allocationSize = mem_req.size,
++        .memoryTypeIndex = mem_type,
++    };
++    if (o->fn.AllocateMemory(dev, &alloc_ci, NULL, &p->dst_mem) != VK_SUCCESS)
++        goto fail;
++    if (o->fn.BindImageMemory(dev, p->dst_image, p->dst_mem, 0) != VK_SUCCESS)
++        goto fail;
++
++    VkImageViewCreateInfo view_ci = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++        .image = p->dst_image,
++        .viewType = VK_IMAGE_VIEW_TYPE_2D,
++        .format = p->dst_vk_fmt,
++        .subresourceRange = {
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .baseMipLevel = 0,
++            .levelCount = 1,
++            .baseArrayLayer = 0,
++            .layerCount = 1,
++        },
++    };
++    if (o->fn.CreateImageView(dev, &view_ci, NULL, &p->dst_view) != VK_SUCCESS)
++        goto fail;
++
++    VkFramebufferCreateInfo fb_ci = {
++        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
++        .renderPass = p->render_pass,
++        .attachmentCount = 1,
++        .pAttachments = &p->dst_view,
++        .width = (uint32_t)w,
++        .height = (uint32_t)h,
++        .layers = 1,
++    };
++    if (o->fn.CreateFramebuffer(dev, &fb_ci, NULL, &p->dst_fb) != VK_SUCCESS)
++        goto fail;
++
++    p->dst_pl_tex = pl_vulkan_wrap(o->gpu, pl_vulkan_wrap_params(
++        .image = p->dst_image,
++        .width = w,
++        .height = h,
++        .format = p->dst_vk_fmt,
++        .usage = usage,
++        .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
++    ));
++    if (!p->dst_pl_tex)
++        goto fail;
++
++    struct ra_tex *ratex = talloc_ptrtype(NULL, ratex);
++    if (!mppl_wrap_tex(mapper->ra, p->dst_pl_tex, ratex)) {
++        talloc_free(ratex);
++        goto fail;
++    }
++    mapper->tex[0] = ratex;
++    p->dst_w = w;
++    p->dst_h = h;
++    p->dst_released_to_pl = false;
++    p->dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++    return true;
++
++fail:
++    destroy_dst_target(mapper);
++    return false;
++}
++
++static bool ensure_pipeline(struct priv_owner *o,
++                            struct priv *p,
++                            const VkAndroidHardwareBufferFormatPropertiesANDROID *fmt_props,
++                            VkSamplerYcbcrModelConversion model,
++                            VkSamplerYcbcrRange range)
++{
++    if (p->pipe_ready &&
++        p->cached_src_fmt == fmt_props->format &&
++        p->cached_ext_fmt == fmt_props->externalFormat &&
++        p->cached_model == model &&
++        p->cached_range == range)
++        return true;
++
++    destroy_pipeline_cache(o, p);
++    VkDevice dev = o->vk->device;
++
++    bool use_ext_fmt = (fmt_props->format == VK_FORMAT_UNDEFINED &&
++                        fmt_props->externalFormat != 0);
++    VkExternalFormatANDROID ext_fmt_info = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
++        .externalFormat = use_ext_fmt ? fmt_props->externalFormat : 0,
++    };
++
++    VkFilter chroma_filter =
++        (fmt_props->formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
++            ? VK_FILTER_LINEAR
++            : VK_FILTER_NEAREST;
++    VkFilter tex_filter =
++        (fmt_props->formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
++            ? VK_FILTER_LINEAR
++            : VK_FILTER_NEAREST;
++
++    VkSamplerYcbcrConversionCreateInfo conv_ci = {
++        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
++        .pNext = use_ext_fmt ? &ext_fmt_info : NULL,
++        .format = use_ext_fmt ? VK_FORMAT_UNDEFINED : fmt_props->format,
++        .ycbcrModel = use_ext_fmt ? model : fmt_props->suggestedYcbcrModel,
++        .ycbcrRange = use_ext_fmt ? range : fmt_props->suggestedYcbcrRange,
++        .components = fmt_props->samplerYcbcrConversionComponents,
++        .xChromaOffset = fmt_props->suggestedXChromaOffset,
++        .yChromaOffset = fmt_props->suggestedYChromaOffset,
++        .chromaFilter = chroma_filter,
++        .forceExplicitReconstruction = VK_FALSE,
++    };
++    if (o->fn.CreateSamplerYcbcrConversion(dev, &conv_ci, NULL, &p->ycbcr_conv) != VK_SUCCESS)
++        goto fail;
++
++    VkSamplerYcbcrConversionInfo conv_info = {
++        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
++        .conversion = p->ycbcr_conv,
++    };
++
++    VkSamplerCreateInfo samp_ci = {
++        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++        .pNext = &conv_info,
++        .magFilter = tex_filter,
++        .minFilter = tex_filter,
++        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
++        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .anisotropyEnable = VK_FALSE,
++        .maxAnisotropy = 1.0f,
++        .compareEnable = VK_FALSE,
++        .unnormalizedCoordinates = VK_FALSE,
++    };
++    if (o->fn.CreateSampler(dev, &samp_ci, NULL, &p->sampler) != VK_SUCCESS)
++        goto fail;
++
++    VkDescriptorSetLayoutBinding binding = {
++        .binding = 0,
++        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++        .descriptorCount = 1,
++        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++        .pImmutableSamplers = &p->sampler,
++    };
++    VkDescriptorSetLayoutCreateInfo dsl_ci = {
++        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++        .bindingCount = 1,
++        .pBindings = &binding,
++    };
++    if (o->fn.CreateDescriptorSetLayout(dev, &dsl_ci, NULL, &p->ds_layout) != VK_SUCCESS)
++        goto fail;
++
++    VkDescriptorPoolSize pool_size = {
++        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++        .descriptorCount = 1,
++    };
++    VkDescriptorPoolCreateInfo pool_ci = {
++        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++        .maxSets = 1,
++        .poolSizeCount = 1,
++        .pPoolSizes = &pool_size,
++    };
++    if (o->fn.CreateDescriptorPool(dev, &pool_ci, NULL, &p->ds_pool) != VK_SUCCESS)
++        goto fail;
++
++    VkDescriptorSetAllocateInfo ds_ai = {
++        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++        .descriptorPool = p->ds_pool,
++        .descriptorSetCount = 1,
++        .pSetLayouts = &p->ds_layout,
++    };
++    if (o->fn.AllocateDescriptorSets(dev, &ds_ai, &p->ds) != VK_SUCCESS)
++        goto fail;
++
++    VkPipelineLayoutCreateInfo pl_ci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++        .setLayoutCount = 1,
++        .pSetLayouts = &p->ds_layout,
++    };
++    if (o->fn.CreatePipelineLayout(dev, &pl_ci, NULL, &p->pipe_layout) != VK_SUCCESS)
++        goto fail;
++
++    VkPipelineShaderStageCreateInfo stages[2] = {
++        {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++            .stage = VK_SHADER_STAGE_VERTEX_BIT,
++            .module = p->vert_mod,
++            .pName = "main",
++        },
++        {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
++            .module = p->frag_mod,
++            .pName = "main",
++        },
++    };
++    VkPipelineVertexInputStateCreateInfo vi_ci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
++    };
++    VkPipelineInputAssemblyStateCreateInfo ia_ci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
++        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
++    };
++    VkPipelineViewportStateCreateInfo vp_ci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
++        .viewportCount = 1,
++        .scissorCount = 1,
++    };
++    VkPipelineRasterizationStateCreateInfo rs_ci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
++        .polygonMode = VK_POLYGON_MODE_FILL,
++        .cullMode = VK_CULL_MODE_NONE,
++        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
++        .lineWidth = 1.0f,
++    };
++    VkPipelineMultisampleStateCreateInfo ms_ci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
++    };
++    VkPipelineColorBlendAttachmentState cb_att = {
++        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
++                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
++    };
++    VkPipelineColorBlendStateCreateInfo cb_ci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++        .attachmentCount = 1,
++        .pAttachments = &cb_att,
++    };
++    VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
++    VkPipelineDynamicStateCreateInfo dyn_ci = {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++        .dynamicStateCount = 2,
++        .pDynamicStates = dyn_states,
++    };
++
++    VkGraphicsPipelineCreateInfo gp_ci = {
++        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++        .stageCount = 2,
++        .pStages = stages,
++        .pVertexInputState = &vi_ci,
++        .pInputAssemblyState = &ia_ci,
++        .pViewportState = &vp_ci,
++        .pRasterizationState = &rs_ci,
++        .pMultisampleState = &ms_ci,
++        .pColorBlendState = &cb_ci,
++        .pDynamicState = &dyn_ci,
++        .layout = p->pipe_layout,
++        .renderPass = p->render_pass,
++        .subpass = 0,
++    };
++    if (o->fn.CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp_ci, NULL, &p->pipeline) != VK_SUCCESS)
++        goto fail;
++
++    p->cached_src_fmt = fmt_props->format;
++    p->cached_ext_fmt = fmt_props->externalFormat;
++    p->cached_model = model;
++    p->cached_range = range;
++    p->pipe_ready = true;
++    return true;
++
++fail:
++    destroy_pipeline_cache(o, p);
++    return false;
++}
++
++static void mapper_uninit(struct ra_hwdec_mapper *mapper)
++{
++    struct priv *p = mapper->priv;
++    struct priv_owner *o = mapper->owner->priv;
++    VkDevice dev = o->vk->device;
++
++    o->AImageReader_setImageListener(o->reader, NULL);
++
++    destroy_dst_target(mapper);
++    destroy_pipeline_cache(o, p);
++
++    if (p->render_pass)
++        o->fn.DestroyRenderPass(dev, p->render_pass, NULL);
++    if (p->vert_mod)
++        o->fn.DestroyShaderModule(dev, p->vert_mod, NULL);
++    if (p->frag_mod)
++        o->fn.DestroyShaderModule(dev, p->frag_mod, NULL);
++    if (p->sem_wait)
++        o->fn.DestroySemaphore(dev, p->sem_wait, NULL);
++    if (p->sem_done)
++        o->fn.DestroySemaphore(dev, p->sem_done, NULL);
++    if (p->fence)
++        o->fn.DestroyFence(dev, p->fence, NULL);
++    if (p->cmd_pool)
++        o->fn.DestroyCommandPool(dev, p->cmd_pool, NULL);
++
++    mp_mutex_destroy(&p->lock);
++    mp_cond_destroy(&p->cond);
++}
++
++static int mapper_init(struct ra_hwdec_mapper *mapper)
++{
++    struct priv *p = mapper->priv;
++    struct priv_owner *o = mapper->owner->priv;
++    VkDevice dev = o->vk->device;
++
++    p->log = mapper->log;
++    mp_mutex_init(&p->lock);
++    mp_cond_init(&p->cond);
++
++    /*
++     * Protect Dolby Vision (Profile 5 IPTPQ / Profile 7 FEL / Profile 8 RPU):
++     * VkSamplerYcbcrConversion premultiplies YCbCr->RGB in hardware, which
++     * breaks IPTPQ reshaping and dual-layer FEL composition. Fall back cleanly
++     * to mediacodec-copy for Dolby Vision while keeping SDR/HDR10/HLG zero-copy.
++     */
++    if (mapper->src_params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) {
++        MP_VERBOSE(p, "Dolby Vision detected, deferring aimagereader-vk to mediacodec-copy for lossless reshaping/FEL.\n");
++        mp_mutex_destroy(&p->lock);
++        mp_cond_destroy(&p->cond);
++        return -1;
++    }
++
++    p->queue_family = o->vk->queue_graphics.index;
++    o->fn.GetDeviceQueue(dev, p->queue_family, 0, &p->queue);
++
++    bool is_hdr = (mapper->src_params.color.transfer == PL_COLOR_TRC_PQ ||
++                   mapper->src_params.color.transfer == PL_COLOR_TRC_HLG ||
++                   mapper->src_params.color.primaries == PL_COLOR_PRIM_BT_2020);
++    p->dst_vk_fmt = is_hdr ? VK_FORMAT_R16G16B16A16_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
++
++    VkCommandPoolCreateInfo cp_ci = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++        .queueFamilyIndex = p->queue_family,
++    };
++    if (o->fn.CreateCommandPool(dev, &cp_ci, NULL, &p->cmd_pool) != VK_SUCCESS)
++        goto fail;
++
++    VkCommandBufferAllocateInfo cb_ai = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++        .commandPool = p->cmd_pool,
++        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++        .commandBufferCount = 1,
++    };
++    if (o->fn.AllocateCommandBuffers(dev, &cb_ai, &p->cmd_buf) != VK_SUCCESS)
++        goto fail;
++
++    VkFenceCreateInfo fence_ci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++    if (o->fn.CreateFence(dev, &fence_ci, NULL, &p->fence) != VK_SUCCESS)
++        goto fail;
++
++    VkSemaphoreCreateInfo sem_ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
++    if (o->fn.CreateSemaphore(dev, &sem_ci, NULL, &p->sem_wait) != VK_SUCCESS ||
++        o->fn.CreateSemaphore(dev, &sem_ci, NULL, &p->sem_done) != VK_SUCCESS)
++        goto fail;
++
++    VkShaderModuleCreateInfo vs_ci = {
++        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++        .codeSize = sizeof(ahb_blit_vert_spv),
++        .pCode = ahb_blit_vert_spv,
++    };
++    VkShaderModuleCreateInfo fs_ci = {
++        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++        .codeSize = sizeof(ahb_blit_frag_spv),
++        .pCode = ahb_blit_frag_spv,
++    };
++    if (o->fn.CreateShaderModule(dev, &vs_ci, NULL, &p->vert_mod) != VK_SUCCESS ||
++        o->fn.CreateShaderModule(dev, &fs_ci, NULL, &p->frag_mod) != VK_SUCCESS)
++        goto fail;
++
++    VkAttachmentDescription att = {
++        .format = p->dst_vk_fmt,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
++        .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++        .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++    };
++    VkAttachmentReference att_ref = {
++        .attachment = 0,
++        .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++    };
++    VkSubpassDescription subpass = {
++        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
++        .colorAttachmentCount = 1,
++        .pColorAttachments = &att_ref,
++    };
++    VkRenderPassCreateInfo rp_ci = {
++        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
++        .attachmentCount = 1,
++        .pAttachments = &att,
++        .subpassCount = 1,
++        .pSubpasses = &subpass,
++    };
++    if (o->fn.CreateRenderPass(dev, &rp_ci, NULL, &p->render_pass) != VK_SUCCESS)
++        goto fail;
++
++    if (!create_dst_target(mapper, mapper->src_params.w, mapper->src_params.h))
++        goto fail;
++
++    AImageReader_ImageListener listener = {
++        .context = p,
++        .onImageAvailable = image_callback,
++    };
++    o->AImageReader_setImageListener(o->reader, &listener);
++
++    mapper->dst_params = mapper->src_params;
++    mapper->dst_params.imgfmt = is_hdr ? IMGFMT_RGBA64 : IMGFMT_RGB0;
++    mapper->dst_params.hw_subfmt = 0;
++    mapper->dst_params.repr.sys = PL_COLOR_SYSTEM_RGB;
++    mapper->dst_params.repr.levels = PL_COLOR_LEVELS_FULL;
++    return 0;
++
++fail:
++    mapper_uninit(mapper);
++    return -1;
++}
++
++static void mapper_unmap(struct ra_hwdec_mapper *mapper)
++{
++    /* Per-frame AImage and temporary VkImage are already released at the end of mapper_map. */
++    (void)mapper;
++}
++
++static int mapper_map(struct ra_hwdec_mapper *mapper)
++{
++    struct priv *p = mapper->priv;
++    struct priv_owner *o = mapper->owner->priv;
++    VkDevice dev = o->vk->device;
++
++    /* Secondary Dolby Vision guard for Profile 8/7 streams carrying RPU side data */
++    if (mapper->src->dovi) {
++        MP_VERBOSE(p, "Frame carries Dolby Vision RPU side data; aborting aimagereader-vk for mediacodec-copy.\n");
++        return -1;
++    }
++
++    if (mapper->src->imgfmt != IMGFMT_MEDIACODEC)
++        return -1;
++
++    mp_mutex_lock(&p->lock);
++    p->image_available = false;
++    mp_mutex_unlock(&p->lock);
++
++    AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)mapper->src->planes[3];
++    int err = av_mediacodec_release_buffer(buffer, 1);
++    if (err != 0) {
++        char errstr[80];
++        av_strerror(err, errstr, sizeof(errstr));
++        MP_ERR(p, "Failed to render MediaCodec buffer: %s\n", errstr);
++        return err == AVERROR(ENOENT) ? 0 : -1;
++    }
++
++    bool image_available = false;
++    mp_mutex_lock(&p->lock);
++    if (!p->image_available)
++        mp_cond_timedwait(&p->cond, &p->lock, MP_TIME_MS_TO_NS(100));
++    image_available = p->image_available;
++    mp_mutex_unlock(&p->lock);
++    if (!image_available)
++        MP_WARN(p, "Waiting for AImageReader frame timed out!\n");
++
++    AImage *image = NULL;
++    media_status_t ret = o->AImageReader_acquireLatestImage(o->reader, &image);
++    if (ret != AMEDIA_OK || !image) {
++        MP_ERR(p, "acquireLatestImage failed: %d\n", ret);
++        return (ret == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE && !image_available)
++            ? 0 : -1;
++    }
++
++    AHardwareBuffer *hwbuf = NULL;
++    ret = o->AImage_getHardwareBuffer(image, &hwbuf);
++    if (ret != AMEDIA_OK || !hwbuf) {
++        MP_ERR(p, "AImage_getHardwareBuffer failed: %d\n", ret);
++        o->AImage_delete(image);
++        return -1;
++    }
++
++    AHardwareBuffer_Desc desc;
++    o->AHardwareBuffer_describe(hwbuf, &desc);
++    int w = (int)desc.width;
++    int h = (int)desc.height;
++    if (w != p->dst_w || h != p->dst_h) {
++        MP_VERBOSE(p, "AHB dimensions changed to %dx%d\n", w, h);
++        if (!create_dst_target(mapper, w, h)) {
++            o->AImage_delete(image);
++            return -1;
++        }
++    }
++
++    VkAndroidHardwareBufferFormatPropertiesANDROID fmt_props = {
++        .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
++    };
++    VkAndroidHardwareBufferPropertiesANDROID ahb_props = {
++        .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
++        .pNext = &fmt_props,
++    };
++    if (o->fn.GetAndroidHardwareBufferPropertiesANDROID(dev, hwbuf, &ahb_props) != VK_SUCCESS) {
++        MP_ERR(p, "vkGetAndroidHardwareBufferPropertiesANDROID failed.\n");
++        o->AImage_delete(image);
++        return -1;
++    }
++
++    VkSamplerYcbcrModelConversion model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
++    switch (mapper->src_params.repr.sys) {
++    case PL_COLOR_SYSTEM_BT_2020_NC:
++    case PL_COLOR_SYSTEM_BT_2020_C:
++        model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020;
++        break;
++    case PL_COLOR_SYSTEM_BT_601:
++        model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
++        break;
++    default:
++        model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
++        break;
++    }
++    VkSamplerYcbcrRange range =
++        (mapper->src_params.repr.levels == PL_COLOR_LEVELS_FULL)
++            ? VK_SAMPLER_YCBCR_RANGE_ITU_FULL
++            : VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
++
++    if (!ensure_pipeline(o, p, &fmt_props, model, range)) {
++        MP_ERR(p, "Failed creating Vulkan YCbCr blit pipeline for AHB.\n");
++        o->AImage_delete(image);
++        return -1;
++    }
++
++    VkImage src_image = VK_NULL_HANDLE;
++    VkDeviceMemory src_mem = VK_NULL_HANDLE;
++    VkImageView src_view = VK_NULL_HANDLE;
++    int result = -1;
++
++    bool use_ext_fmt = (fmt_props.format == VK_FORMAT_UNDEFINED &&
++                        fmt_props.externalFormat != 0);
++    VkExternalFormatANDROID ext_fmt_info = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
++        .externalFormat = use_ext_fmt ? fmt_props.externalFormat : 0,
++    };
++    VkExternalMemoryImageCreateInfo ext_mem_ci = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++        .pNext = use_ext_fmt ? &ext_fmt_info : NULL,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++    };
++    VkImageCreateInfo src_img_ci = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .pNext = &ext_mem_ci,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = use_ext_fmt ? VK_FORMAT_UNDEFINED : fmt_props.format,
++        .extent = { (uint32_t)w, (uint32_t)h, 1 },
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++    };
++    if (o->fn.CreateImage(dev, &src_img_ci, NULL, &src_image) != VK_SUCCESS)
++        goto cleanup;
++
++    uint32_t mem_type = find_memory_type(o, ahb_props.memoryTypeBits, 0);
++    if (mem_type == UINT32_MAX)
++        goto cleanup;
++
++    VkImportAndroidHardwareBufferInfoANDROID import_info = {
++        .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++        .buffer = hwbuf,
++    };
++    VkMemoryDedicatedAllocateInfo dedicated_info = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++        .pNext = &import_info,
++        .image = src_image,
++    };
++    VkMemoryAllocateInfo alloc_info = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .pNext = &dedicated_info,
++        .allocationSize = ahb_props.allocationSize,
++        .memoryTypeIndex = mem_type,
++    };
++    if (o->fn.AllocateMemory(dev, &alloc_info, NULL, &src_mem) != VK_SUCCESS)
++        goto cleanup;
++    if (o->fn.BindImageMemory(dev, src_image, src_mem, 0) != VK_SUCCESS)
++        goto cleanup;
++
++    VkSamplerYcbcrConversionInfo conv_info = {
++        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
++        .conversion = p->ycbcr_conv,
++    };
++    VkImageViewCreateInfo src_view_ci = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++        .pNext = &conv_info,
++        .image = src_image,
++        .viewType = VK_IMAGE_VIEW_TYPE_2D,
++        .format = use_ext_fmt ? VK_FORMAT_UNDEFINED : fmt_props.format,
++        .subresourceRange = {
++            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++            .baseMipLevel = 0,
++            .levelCount = 1,
++            .baseArrayLayer = 0,
++            .layerCount = 1,
++        },
++    };
++    if (o->fn.CreateImageView(dev, &src_view_ci, NULL, &src_view) != VK_SUCCESS)
++        goto cleanup;
++
++    VkDescriptorImageInfo di = {
++        .imageView = src_view,
++        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++    };
++    VkWriteDescriptorSet write_ds = {
++        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++        .dstSet = p->ds,
++        .dstBinding = 0,
++        .descriptorCount = 1,
++        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++        .pImageInfo = &di,
++    };
++    o->fn.UpdateDescriptorSets(dev, 1, &write_ds, 0, NULL);
++
++    /* Acquire destination image back from libplacebo if previously released */
++    bool need_wait_sem = false;
++    if (p->dst_released_to_pl) {
++        bool held = pl_vulkan_hold_ex(o->gpu, pl_vulkan_hold_params(
++            .tex = p->dst_pl_tex,
++            .out_layout = &p->dst_layout,
++            .qf = VK_QUEUE_FAMILY_IGNORED,
++            .semaphore = (pl_vulkan_sem){ .sem = p->sem_wait },
++        ));
++        need_wait_sem = held;
++        p->dst_released_to_pl = false;
++    }
++
++    o->fn.ResetCommandBuffer(p->cmd_buf, 0);
++    VkCommandBufferBeginInfo begin_ci = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++    };
++    if (o->fn.BeginCommandBuffer(p->cmd_buf, &begin_ci) != VK_SUCCESS)
++        goto cleanup;
++
++    VkImageMemoryBarrier pre_barriers[2] = {
++        {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .srcAccessMask = 0,
++            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = src_image,
++            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++        },
++        {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .srcAccessMask = 0,
++            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++            .oldLayout = p->dst_layout,
++            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = p->dst_image,
++            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++        },
++    };
++    o->fn.CmdPipelineBarrier(
++        p->cmd_buf,
++        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++        0, 0, NULL, 0, NULL, 2, pre_barriers);
++
++    VkRenderPassBeginInfo rp_bi = {
++        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
++        .renderPass = p->render_pass,
++        .framebuffer = p->dst_fb,
++        .renderArea = { { 0, 0 }, { (uint32_t)w, (uint32_t)h } },
++    };
++    o->fn.CmdBeginRenderPass(p->cmd_buf, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
++    o->fn.CmdBindPipeline(p->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
++    o->fn.CmdBindDescriptorSets(p->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                                p->pipe_layout, 0, 1, &p->ds, 0, NULL);
++
++    VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
++    VkRect2D scissor = { { 0, 0 }, { (uint32_t)w, (uint32_t)h } };
++    o->fn.CmdSetViewport(p->cmd_buf, 0, 1, &vp);
++    o->fn.CmdSetScissor(p->cmd_buf, 0, 1, &scissor);
++    o->fn.CmdDraw(p->cmd_buf, 3, 1, 0, 0);
++    o->fn.CmdEndRenderPass(p->cmd_buf);
++
++    VkImageMemoryBarrier post_barrier = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++        .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = p->dst_image,
++        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
++    };
++    o->fn.CmdPipelineBarrier(
++        p->cmd_buf,
++        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++        0, 0, NULL, 0, NULL, 1, &post_barrier);
++
++    if (o->fn.EndCommandBuffer(p->cmd_buf) != VK_SUCCESS)
++        goto cleanup;
++
++    o->fn.ResetFences(dev, 1, &p->fence);
++    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++    VkSubmitInfo submit = {
++        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++        .waitSemaphoreCount = need_wait_sem ? 1 : 0,
++        .pWaitSemaphores = need_wait_sem ? &p->sem_wait : NULL,
++        .pWaitDstStageMask = need_wait_sem ? &wait_stage : NULL,
++        .commandBufferCount = 1,
++        .pCommandBuffers = &p->cmd_buf,
++        .signalSemaphoreCount = 1,
++        .pSignalSemaphores = &p->sem_done,
++    };
++
++    o->vk->lock_queue(o->vk, p->queue_family, 0);
++    VkResult qres = o->fn.QueueSubmit(p->queue, 1, &submit, p->fence);
++    o->vk->unlock_queue(o->vk, p->queue_family, 0);
++    if (qres != VK_SUCCESS)
++        goto cleanup;
++
++    /* Wait for GPU blit completion so AHB & AImage can be immediately returned to MediaCodec */
++    o->fn.WaitForFences(dev, 1, &p->fence, VK_TRUE, UINT64_MAX);
++    p->dst_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++
++    pl_vulkan_release_ex(o->gpu, pl_vulkan_release_params(
++        .tex = p->dst_pl_tex,
++        .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++        .qf = VK_QUEUE_FAMILY_IGNORED,
++        .semaphore = (pl_vulkan_sem){ .sem = p->sem_done },
++    ));
++    p->dst_released_to_pl = true;
++    result = 0;
++
++cleanup:
++    if (src_view)
++        o->fn.DestroyImageView(dev, src_view, NULL);
++    if (src_image)
++        o->fn.DestroyImage(dev, src_image, NULL);
++    if (src_mem)
++        o->fn.FreeMemory(dev, src_mem, NULL);
++    o->AImage_delete(image);
++    return result;
++}
++
++const struct ra_hwdec_driver ra_hwdec_aimagereader_vk = {
++    .name = "aimagereader-vk",
++    .priv_size = sizeof(struct priv_owner),
++    .imgfmts = {IMGFMT_MEDIACODEC, 0},
++    .device_type = AV_HWDEVICE_TYPE_MEDIACODEC,
++    .init = init,
++    .uninit = uninit,
++    .mapper = &(const struct ra_hwdec_mapper_driver){
++        .priv_size = sizeof(struct priv),
++        .init = mapper_init,
++        .uninit = mapper_uninit,
++        .map = mapper_map,
++        .unmap = mapper_unmap,
++    },
++};

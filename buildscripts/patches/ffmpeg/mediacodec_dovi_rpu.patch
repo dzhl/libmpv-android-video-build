@@ -1,5 +1,18 @@
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index 2ea4f94..1d8f72f 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -469,7 +469,7 @@ OBJS-$(CONFIG_HEVC_AMF_DECODER)        += amfdec.o
+ OBJS-$(CONFIG_HEVC_CUVID_DECODER)      += cuviddec.o
+ OBJS-$(CONFIG_HEVC_D3D12VA_ENCODER)    += d3d12va_encode_hevc.o h265_profile_level.o \
+                                           h2645data.o hw_base_encode_h265.o
+-OBJS-$(CONFIG_HEVC_MEDIACODEC_DECODER) += mediacodecdec.o
++OBJS-$(CONFIG_HEVC_MEDIACODEC_DECODER) += mediacodecdec.o dovi_rpu.o dovi_rpuenc.o
+ OBJS-$(CONFIG_HEVC_MEDIACODEC_ENCODER) += mediacodecenc.o
+ OBJS-$(CONFIG_HEVC_MF_ENCODER)         += mfenc.o mf_utils.o
+ OBJS-$(CONFIG_HEVC_NVENC_ENCODER)      += nvenc_hevc.o nvenc.o
 diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
-index 83ed965..96f285e 100644
+index 0551370..53281df 100644
 --- a/libavcodec/mediacodecdec.c
 +++ b/libavcodec/mediacodecdec.c
 @@ -20,6 +20,7 @@
@@ -22,12 +35,13 @@ index 83ed965..96f285e 100644
  #include "hevc/parse.h"
  #include "hevc/sei.h"
  #include "hwconfig.h"
-@@ -60,8 +66,578 @@ typedef struct MediaCodecContext {
+@@ -60,8 +66,705 @@ typedef struct MediaCodecContext {
      int use_ndk_codec;
      // Ref. MediaFormat KEY_OPERATING_RATE
      int operating_rate;
 +    char *strip_t35_prefixes;
 +    int strip_dovi_rpu;
++    int dovi_passthrough;
 +
 +#if CONFIG_HEVC_MEDIACODEC_DECODER
 +    H2645Packet hevc_h2645_pkt;
@@ -47,6 +61,10 @@ index 83ed965..96f285e 100644
 +    } dovi_queue[MEDIACODEC_DOVI_QUEUE_SIZE];
 +    int dovi_queue_pos;
 +    int dovi_has_rpu;
++    int dovi_passthrough_active;
++    int dovi_convert_p7_to_p8;
++    int dovi_p7_converted_logged;
++    DOVIContext dovi_enc_ctx;
 +#endif
 +#endif
  } MediaCodecContext;
@@ -398,7 +416,11 @@ index 83ed965..96f285e 100644
 +    uint8_t *dst;
 +    int out_pos = 0;
 +
-+    if (!s->strip_dovi_rpu || avctx->codec_id != AV_CODEC_ID_HEVC ||
++#if CONFIG_DOVI_RPUDEC
++    if (s->dovi_passthrough_active)
++        return;
++#endif
++    if ((!s->strip_dovi_rpu && !s->dovi_passthrough) || avctx->codec_id != AV_CODEC_ID_HEVC ||
 +        !pkt || !pkt->data || pkt->size <= 6)
 +        return;
 +
@@ -550,6 +572,124 @@ index 83ed965..96f285e 100644
 +    }
 +}
 +
++static void mediacodec_convert_hevc_dovi_p7_to_p8(AVCodecContext *avctx,
++                                                  MediaCodecContext *s,
++                                                  AVPacket *pkt)
++{
++    int ret;
++    int has_dovi_nals = 0;
++    uint8_t *converted_rpu = NULL;
++    int converted_rpu_size = 0;
++    int max_out_size = 0;
++    AVPacket filtered_pkt = { 0 };
++    uint8_t *dst;
++    int out_pos = 0;
++
++    if (!s->dovi_passthrough_active || !s->dovi_convert_p7_to_p8 ||
++        avctx->codec_id != AV_CODEC_ID_HEVC || !pkt || !pkt->data || pkt->size <= 6)
++        return;
++
++    ret = ff_h2645_packet_split(&s->hevc_h2645_pkt, pkt->data, pkt->size,
++                                avctx, 0, AV_CODEC_ID_HEVC, H2645_FLAG_SMALL_PADDING);
++    if (ret < 0 || s->hevc_h2645_pkt.nb_nals <= 0)
++        return;
++
++    for (int i = 0; i < s->hevc_h2645_pkt.nb_nals; i++) {
++        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
++        if (nal->type == HEVC_NAL_UNSPEC63) {
++            has_dovi_nals = 1;
++            continue;
++        }
++        if (nal->type == HEVC_NAL_UNSPEC62 && nal->size > 2 &&
++            !nal->nuh_layer_id && !nal->temporal_id) {
++            has_dovi_nals = 1;
++            if (!converted_rpu &&
++                ff_dovi_rpu_parse(&s->dovi_ctx, nal->data + 2, nal->size - 2,
++                                  avctx->err_recognition) >= 0) {
++                AVDOVIMetadata *dovi = NULL;
++                int msz = ff_dovi_get_metadata(&s->dovi_ctx, &dovi);
++                if (msz > 0 && dovi) {
++                    AVDOVIRpuDataHeader *hdr = av_dovi_get_header(dovi);
++                    if (hdr) {
++                        hdr->disable_residual_flag = 1;
++                        hdr->el_spatial_resampling_filter_flag = 0;
++                        hdr->vdr_rpu_profile = 1;
++                    }
++                    if (ff_dovi_rpu_generate(&s->dovi_enc_ctx, dovi, FF_DOVI_WRAP_NAL,
++                                             &converted_rpu, &converted_rpu_size) < 0) {
++                        av_freep(&converted_rpu);
++                        converted_rpu_size = 0;
++                    }
++                    av_free(dovi);
++                }
++            }
++            if (converted_rpu && converted_rpu_size > 0)
++                max_out_size += 6 + converted_rpu_size;
++            continue;
++        }
++        max_out_size += 4 + nal->raw_size;
++    }
++
++    if (!has_dovi_nals || max_out_size <= 0) {
++        av_freep(&converted_rpu);
++        return;
++    }
++
++    if (av_new_packet(&filtered_pkt, max_out_size) < 0) {
++        av_freep(&converted_rpu);
++        return;
++    }
++
++    dst = filtered_pkt.data;
++    int wrote_rpu = 0;
++    for (int i = 0; i < s->hevc_h2645_pkt.nb_nals; i++) {
++        const H2645NAL *nal = &s->hevc_h2645_pkt.nals[i];
++        if (nal->type == HEVC_NAL_UNSPEC63)
++            continue;
++        if (nal->type == HEVC_NAL_UNSPEC62) {
++            if (!wrote_rpu && converted_rpu && converted_rpu_size > 0) {
++                dst[out_pos++] = 0x00;
++                dst[out_pos++] = 0x00;
++                dst[out_pos++] = 0x00;
++                dst[out_pos++] = 0x01;
++                dst[out_pos++] = 0x7C; /* HEVC_NAL_UNSPEC62 << 1 */
++                dst[out_pos++] = 0x01; /* temporal_id_plus1 = 1 */
++                memcpy(dst + out_pos, converted_rpu, converted_rpu_size);
++                out_pos += converted_rpu_size;
++                wrote_rpu = 1;
++            }
++            continue;
++        }
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x00;
++        dst[out_pos++] = 0x01;
++        memcpy(dst + out_pos, nal->raw_data, nal->raw_size);
++        out_pos += nal->raw_size;
++    }
++    av_freep(&converted_rpu);
++
++    if (out_pos <= 0) {
++        av_packet_unref(&filtered_pkt);
++        return;
++    }
++
++    filtered_pkt.size = out_pos;
++    if (av_packet_copy_props(&filtered_pkt, pkt) < 0) {
++        av_packet_unref(&filtered_pkt);
++        return;
++    }
++
++    if (!s->dovi_p7_converted_logged) {
++        s->dovi_p7_converted_logged = 1;
++        av_log(avctx, AV_LOG_INFO,
++               "Converted HEVC Dolby Vision Profile 7 packet (EL stripped + RPU transcoded to Profile 8.1) for MediaCodec passthrough\n");
++    }
++
++    av_packet_unref(pkt);
++    av_packet_move_ref(pkt, &filtered_pkt);
++}
++
 +static void mediacodec_dovi_attach_frame(MediaCodecContext *s, AVFrame *frame)
 +{
 +    int best = -1;
@@ -601,7 +741,7 @@ index 83ed965..96f285e 100644
  static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  {
      MediaCodecContext *s = avctx->priv_data;
-@@ -71,6 +647,14 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+@@ -71,6 +774,15 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
  
      av_packet_unref(&s->buffered_pkt);
  
@@ -610,13 +750,14 @@ index 83ed965..96f285e 100644
 +#if CONFIG_DOVI_RPUDEC
 +    mediacodec_dovi_clear_queue(s);
 +    ff_dovi_ctx_unref(&s->dovi_ctx);
++    ff_dovi_ctx_unref(&s->dovi_enc_ctx);
 +#endif
 +#endif
 +
      return 0;
  }
  
-@@ -353,6 +937,18 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+@@ -353,6 +1065,18 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
          ret = hevc_set_extradata(avctx, format);
          if (ret < 0)
              goto done;
@@ -635,7 +776,73 @@ index 83ed965..96f285e 100644
          break;
  #endif
  #if CONFIG_MPEG2_MEDIACODEC_DECODER
-@@ -504,8 +1100,13 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -453,6 +1177,65 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+     s->ctx->delay_flush = s->delay_flush;
+     s->ctx->use_ndk_codec = s->use_ndk_codec;
+ 
++#if CONFIG_HEVC_MEDIACODEC_DECODER && CONFIG_DOVI_RPUDEC
++    if (avctx->codec_id == AV_CODEC_ID_HEVC && s->dovi_passthrough && s->dovi_has_rpu &&
++        (s->dovi_ctx.cfg.dv_profile == 5 || s->dovi_ctx.cfg.dv_profile == 7 ||
++         s->dovi_ctx.cfg.dv_profile == 8)) {
++        int src_dv_profile = s->dovi_ctx.cfg.dv_profile;
++        int android_dv_profile = (src_dv_profile == 5) ? 0x20 : 0x100; /* DvheStn (P5) or DvheSt (P8) */
++        ff_AMediaFormat_setString(format, "mime", "video/dolby-vision");
++        ff_AMediaFormat_setInt32(format, "profile", android_dv_profile);
++        ret = ff_mediacodec_dec_init(avctx, s->ctx, "video/dolby-vision", format);
++        if (ret == 0) {
++            s->dovi_passthrough_active = 1;
++            if (src_dv_profile == 7) {
++                s->dovi_convert_p7_to_p8 = 1;
++                s->dovi_enc_ctx.logctx = avctx;
++                s->dovi_enc_ctx.cfg = s->dovi_ctx.cfg;
++                s->dovi_enc_ctx.cfg.dv_profile = 8;
++                s->dovi_enc_ctx.cfg.dv_bl_signal_compatibility_id = 1;
++                s->dovi_enc_ctx.cfg.el_present_flag = 0;
++                s->dovi_enc_ctx.cfg.rpu_present_flag = 1;
++                s->dovi_enc_ctx.cfg.bl_present_flag = 1;
++                av_log(avctx, AV_LOG_INFO,
++                       "MediaCodec Dolby Vision passthrough enabled (Profile 7 -> 8.1 real-time conversion)\n");
++            } else {
++                av_log(avctx, AV_LOG_INFO,
++                       "MediaCodec Dolby Vision passthrough enabled (Profile %d)\n", src_dv_profile);
++            }
++        } else {
++            av_log(avctx, AV_LOG_WARNING,
++                   "MediaCodec video/dolby-vision init failed (profile %d, ret=%d), falling back to video/hevc\n",
++                   src_dv_profile, ret);
++            s->ctx = NULL;
++            ff_AMediaFormat_delete(format);
++            format = ff_AMediaFormat_new(s->use_ndk_codec);
++            if (!format) {
++                ret = AVERROR_EXTERNAL;
++                goto done;
++            }
++            ret = hevc_set_extradata(avctx, format);
++            if (ret < 0)
++                goto done;
++            ff_AMediaFormat_setString(format, "mime", codec_mime);
++            ff_AMediaFormat_setInt32(format, "width", avctx->width);
++            ff_AMediaFormat_setInt32(format, "height", avctx->height);
++            if (s->operating_rate > 0)
++                ff_AMediaFormat_setInt32(format, "operating-rate", s->operating_rate);
++            s->ctx = av_mallocz(sizeof(*s->ctx));
++            if (!s->ctx) {
++                ret = AVERROR(ENOMEM);
++                goto done;
++            }
++            s->ctx->delay_flush = s->delay_flush;
++            s->ctx->use_ndk_codec = s->use_ndk_codec;
++            if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
++                s->ctx = NULL;
++                goto done;
++            }
++        }
++    } else
++#endif
+     if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
+         s->ctx = NULL;
+         goto done;
+@@ -504,8 +1287,13 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
  
      /* poll for new frame */
      ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, false);
@@ -650,7 +857,7 @@ index 83ed965..96f285e 100644
  
      /* feed decoder */
      while (1) {
-@@ -523,6 +1124,10 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -523,6 +1311,10 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
                  if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
                      ret == AVERROR(EAGAIN))
                      continue;
@@ -661,7 +868,7 @@ index 83ed965..96f285e 100644
                  return ret;
              }
              s->ctx->current_input_buffer = index;
-@@ -560,12 +1165,29 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -560,12 +1352,30 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
              ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
              if (ret < 0)
                  return ret;
@@ -687,25 +894,27 @@ index 83ed965..96f285e 100644
 +        mediacodec_filter_invalid_hdr10plus_sei(avctx, s, &s->buffered_pkt);
 +#if CONFIG_DOVI_RPUDEC
 +        mediacodec_dovi_parse_pkt(avctx, s, &s->buffered_pkt);
++        mediacodec_convert_hevc_dovi_p7_to_p8(avctx, s, &s->buffered_pkt);
 +#endif
 +        mediacodec_strip_hevc_dovi_rpu(avctx, s, &s->buffered_pkt);
 +#endif
      }
  
      return AVERROR(EAGAIN);
-@@ -577,6 +1199,11 @@ static void mediacodec_decode_flush(AVCodecContext *avctx)
+@@ -577,6 +1387,12 @@ static void mediacodec_decode_flush(AVCodecContext *avctx)
  
      av_packet_unref(&s->buffered_pkt);
  
 +#if CONFIG_HEVC_MEDIACODEC_DECODER && CONFIG_DOVI_RPUDEC
 +    ff_dovi_ctx_flush(&s->dovi_ctx);
++    ff_dovi_ctx_flush(&s->dovi_enc_ctx);
 +    mediacodec_dovi_clear_queue(s);
 +#endif
 +
      ff_mediacodec_dec_flush(avctx, s->ctx);
  }
  
-@@ -602,6 +1229,10 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+@@ -602,6 +1418,12 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                     OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
      { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
              OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
@@ -713,6 +922,8 @@ index 83ed965..96f285e 100644
 +                            OFFSET(strip_t35_prefixes), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, VD },
 +    { "strip_dovi_rpu", "Strip HEVC Dolby Vision RPU NAL (type 62) before feeding MediaCodec",
 +                        OFFSET(strip_dovi_rpu), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
++    { "dovi_passthrough", "Enable Android video/dolby-vision passthrough with Profile 7 -> 8.1 real-time RPU conversion",
++                          OFFSET(dovi_passthrough), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
      { NULL }
  };
  
